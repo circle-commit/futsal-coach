@@ -478,6 +478,33 @@ export function planHighlightDirector(R, brf, sampler, ev) {
   let attackerId = ev.playerId;
   let passerId = null;
 
+  if (ev.kind === 'shot' && ev.shot) {
+    const sh = ev.shot;
+    freezeT = sh.t;
+    attackerId = sh.playerId;
+    passerId = sh.keyPassFrom ?? null;
+    const seekT = Math.max(0, Math.min(ev.seekT ?? freezeT - 1.8, freezeT - 1.1));
+    const snapshot = computeSaotSnapshot(R, brf, sampler, freezeT, { attackerId, passerId });
+    const lookRight = sh.goalX > R.court[0] * 0.5;
+    if (snapshot) {
+      snapshot.shot = sh;
+      snapshot.camTarget = [(sh.from[0] + sh.goalX) * 0.5, R.court[1] * 0.5, 0.72];
+      snapshot.camYaw = lookRight ? -0.78 : 0.78;
+      snapshot.camPitch = 0.40;
+      snapshot.camDist = clamp(16.5 + sh.dist * 0.55, 16, 26);
+    }
+    return {
+      kind: 'shot',
+      seekT,
+      freezeT,
+      endT: Math.max(ev.end || freezeT + 2.0, freezeT + 1.8),
+      sweepMs: 720,
+      holdMs: 2500,
+      outroMs: 750,
+      snapshot,
+    };
+  }
+
   if (ev.kind === 'buildup') {
     // 빌드업 체인 안의 마지막 전진 패스 릴리즈 순간을 판독 포인트로 선택
     const chainPasses = (R.passes || []).filter(ps =>
@@ -1070,17 +1097,18 @@ function drawSaotGroundZone(ctx, cam, W, snap, wallAlpha) {
   }
 }
 
-/** 좌측 상단 에디토리얼 EPL SAOT 판독 그래픽 카드 (이모지·네온 번짐 없음) */
+/** 좌측 상단 에디토리얼 EPL SAOT / SHOT xG 판독 그래픽 카드 (이모지·네온 번짐 없음) */
 function drawSaotHudCard(ctx, width, snap, wallAlpha, holdProgress, nameOf, P) {
   if (!snap || wallAlpha <= 0.02) return;
-  const isBreak = snap.status === 'BREAK';
+  const sh = snap.shot || null;
+  const isBreak = sh ? sh.onTarget : snap.status === 'BREAK';
   const accent = isBreak ? '#c8f904' : '#38bdf8';
   const attName = P[snap.attackerId] ? nameOf(P[snap.attackerId]) : '-';
   const defName = snap.defenderId != null && P[snap.defenderId] ? nameOf(P[snap.defenderId]) : '수비 기준선';
   const passName = snap.passerId != null && P[snap.passerId] ? nameOf(P[snap.passerId]) : null;
   const sign = snap.margin >= 0 ? '+' : '';
 
-  const cardW = Math.min(356, width - 28);
+  const cardW = Math.min(372, width - 28);
   const cardH = passName ? 106 : 90;
   const x = 14, y = 14;
 
@@ -1103,10 +1131,10 @@ function drawSaotHudCard(ctx, width, snap, wallAlpha, holdProgress, nameOf, P) {
   ctx.fillStyle = accent;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
-  ctx.fillText('SAOT TACTICAL LINE CHECK', x + 15, y + 10);
+  ctx.fillText(sh ? 'EPL SHOT & xG TELEMETRY' : 'SAOT TACTICAL LINE CHECK', x + 15, y + 10);
 
-  // 우측 상단 마진 수치 배지
-  const mTxt = `${sign}${snap.margin.toFixed(2)} m`;
+  // 우측 상단 수치 배지 (슈팅일 때는 xG, 라인 판독일 때는 m 마진)
+  const mTxt = sh ? `${sh.xg.toFixed(2)} xG` : `${sign}${snap.margin.toFixed(2)} m`;
   ctx.font = '800 16px "Barlow Condensed", sans-serif';
   const mw = ctx.measureText(mTxt).width + 14;
   roundRect(ctx, x + cardW - mw - 12, y + 8, mw, 22, 2);
@@ -1122,17 +1150,24 @@ function drawSaotHudCard(ctx, width, snap, wallAlpha, holdProgress, nameOf, P) {
   ctx.fillStyle = '#ffffff';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
-  ctx.fillText(snap.verdictKo, x + 15, y + 28);
+  ctx.fillText(sh ? `${sh.outcomeKo}  ·  ${sh.kmh.toFixed(1)} km/h` : snap.verdictKo, x + 15, y + 28);
 
-  // 공격 vs 최종 수비 비교 메타
+  // 세부 분석 메타
   ctx.font = '600 12px "Pretendard Variable", Pretendard, -apple-system, sans-serif';
   ctx.fillStyle = '#c5cbc7';
-  const spPart = snap.attKmh >= 3 ? ` (${snap.attKmh.toFixed(1)} km/h)` : '';
-  ctx.fillText(`침투: ${attName}${spPart}  ·  최종 수비: ${defName}`, x + 15, y + 55);
-
-  if (passName) {
-    ctx.fillStyle = '#959c98';
-    ctx.fillText(`패스 배급 타이밍: ${passName} → ${attName}`, x + 15, y + 74);
+  if (sh) {
+    ctx.fillText(`슈터: ${attName}  ·  거리 ${sh.dist}m (각도 ${sh.angleDeg}° · 블록 ${sh.blockers}명)`, x + 15, y + 55);
+    if (passName) {
+      ctx.fillStyle = '#959c98';
+      ctx.fillText(`키패스 어시스트: ${passName} → ${attName}`, x + 15, y + 74);
+    }
+  } else {
+    const spPart = snap.attKmh >= 3 ? ` (${snap.attKmh.toFixed(1)} km/h)` : '';
+    ctx.fillText(`침투: ${attName}${spPart}  ·  최종 수비: ${defName}`, x + 15, y + 55);
+    if (passName) {
+      ctx.fillStyle = '#959c98';
+      ctx.fillText(`패스 배급 타이밍: ${passName} → ${attName}`, x + 15, y + 74);
+    }
   }
 
   // 프리즈 진행 바
@@ -1464,9 +1499,52 @@ export function createReplay3DController({ R, brf, nameOf, numOf }) {
       }
     }
 
-    // 3) SAOT 바닥 수비↔공격 비교 밴드
-    if (snap && saotAlpha > 0.01) {
+    // 3) SAOT 바닥 수비↔공격 비교 밴드 (슈팅 시퀀스가 아닐 때) 또는 슈팅 xG 각도 콘
+    if (snap && saotAlpha > 0.01 && !snap.shot) {
       drawSaotGroundZone(ctx, cam, W, snap, saotAlpha);
+    }
+    if (snap?.shot && saotAlpha > 0.01) {
+      const sh = snap.shot;
+      const halfG = Math.min(1.5, W * 0.16);
+      const conePoly = clipPolygon3D(cam, [
+        [sh.from[0], sh.from[1], 0.015],
+        [sh.goalX, W / 2 - halfG, 0.015],
+        [sh.goalX, W / 2 + halfG, 0.015],
+      ]);
+      fillPoly2D(ctx, conePoly, `rgba(200,249,4,${(0.18 * saotAlpha).toFixed(3)})`, `rgba(200,249,4,${(0.55 * saotAlpha).toFixed(3)})`, 1.4);
+    }
+
+    // 슈팅 탄도 레이저 궤적 (최근 1.4초 이내 발생 슈팅 또는 프리즈 중인 슈팅)
+    for (const sh of brf.epl?.shots || []) {
+      const age = t - sh.t;
+      const isFrozenShot = saotAlpha > 0.05 && snap?.shot?.id === sh.id;
+      if ((age >= -0.1 && age <= 1.35) || isFrozenShot) {
+        const a = isFrozenShot ? saotAlpha : clamp(1 - Math.max(0, age) / 1.35, 0.2, 0.96);
+        const targetY = clamp(sh.to[1], W / 2 - 2.4, W / 2 + 2.4);
+        const targetZ = sh.onTarget ? 0.95 : 1.35;
+        const shotArc = [];
+        for (let k = 0; k <= 14; k++) {
+          const u = k / 14;
+          shotArc.push([
+            lerp(sh.from[0], sh.goalX, u),
+            lerp(sh.from[1], targetY, u),
+            0.12 + u * targetZ + Math.sin(u * Math.PI) * 0.22,
+          ]);
+        }
+        const beamCol = sh.onTarget ? `rgba(200,249,4,${a.toFixed(3)})` : `rgba(56,189,248,${a.toFixed(3)})`;
+        strokePolyline3D(ctx, cam, [[sh.from[0], sh.from[1], 0.02], [sh.goalX, targetY, 0.02]], `rgba(255,255,255,${(a * 0.35).toFixed(3)})`, 1.5, [5, 4]);
+        strokePolyline3D(ctx, cam, shotArc, beamCol, 3.2);
+        const imp = project3D(cam, sh.goalX, targetY, 0.12 + targetZ);
+        if (imp.visible) {
+          ctx.save();
+          ctx.strokeStyle = beamCol;
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(imp.sx, imp.sy, 7, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
     }
 
     // 4) 선수 이동 리본 궤적 & 패스 아크
@@ -1527,7 +1605,7 @@ export function createReplay3DController({ R, brf, nameOf, numOf }) {
     const queue = [
       makeGoalRenderItem(cam, L, W, true),
       makeGoalRenderItem(cam, L, W, false),
-      ...makeSaotWallRenderItems(cam, W, snap, saotAlpha),
+      ...(snap?.shot ? [] : makeSaotWallRenderItems(cam, W, snap, saotAlpha)),
     ];
 
     for (const p of P) {
@@ -1581,7 +1659,7 @@ export function createReplay3DController({ R, brf, nameOf, numOf }) {
       orbit: 'FREE 360° ORBIT',
     };
     const tagTxt = dirState?.freezing
-      ? 'VAR FREEZE · SAOT LINE ANALYSIS'
+      ? (snap?.shot ? 'VAR FREEZE · SHOT & xG ANALYSIS' : 'VAR FREEZE · SAOT LINE ANALYSIS')
       : `${camLabels[camState.preset] || '3D VIEW'} · 드래그 회전`;
     ctx.save();
     ctx.font = '700 11px "Barlow Condensed", "Pretendard Variable", sans-serif';

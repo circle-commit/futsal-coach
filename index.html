@@ -263,6 +263,7 @@
           <button data-tg="trail" aria-pressed="true">이동 궤적</button>
           <button data-tg="ball" aria-pressed="true">공</button>
           <button data-tg="heat" aria-pressed="false">히트맵</button>
+          <button data-tg="pc" aria-pressed="false">피치 컨트롤</button>
         </span>
       </div>
       <canvas id="board" class="board"></canvas>
@@ -277,13 +278,41 @@
     </section>
   </div>
 
-  <section class="sheet">
+  <section class="sheet" id="eplPanel">
     <div class="sec-head">
       <div class="sec-title">
         <span class="sec-idx">01</span>
         <div>
-          <h2>선수별 기록 카드</h2>
-          <p class="sub">이름 칸에서 선수를 지정하면 개인 통산 기록과 최고 속도 신기록(PB)이 이어지며, 단톡방 공유용 PNG 이미지로 바로 저장할 수 있습니다.</p>
+          <h2>EPL 공식 매치 분석 · 기대득점(xG) &amp; 전술 지표</h2>
+          <p class="sub">Opta · Second Spectrum 방식의 트래킹 기반 기대득점(xG), 라인 브레이킹 패스, 압박 강도(PPDA), 공간 지배율(Pitch Control)을 분석합니다.</p>
+        </div>
+      </div>
+    </div>
+    <div class="epl-notes" id="eplNotes"></div>
+    <div class="epl-grid">
+      <div class="epl-col">
+        <h3>팀 매치 스탯 비교</h3>
+        <div id="eplStatsBoard" class="epl-h2h-wrap"></div>
+        <h3 style="margin-top:16px">공격 진영 진입 채널 (좌 · 중 · 우 비중)</h3>
+        <div id="eplChannels" class="epl-channels"></div>
+      </div>
+      <div class="epl-col">
+        <h3>슈팅 맵 &amp; 기대득점 (Shot Map · 원 크기 = xG) <small id="eplShotSum"></small></h3>
+        <canvas id="eplShotMap" class="board"></canvas>
+        <p class="note">볼트 테두리 = 유효슈팅 · 점선 = 수비 블록/빗나감 · 원을 클릭하면 해당 슈팅 장면으로 이동합니다.</p>
+        <h3 style="margin-top:14px">시간대별 누적 기대득점 (xG Flow)</h3>
+        <canvas id="eplXgChart"></canvas>
+      </div>
+    </div>
+  </section>
+
+  <section class="sheet">
+    <div class="sec-head">
+      <div class="sec-title">
+        <span class="sec-idx">02</span>
+        <div>
+          <h2>선수별 기록 카드 (6대 능력치 · 스포츠 사이언스)</h2>
+          <p class="sub">이름 칸에서 선수를 지정하면 개인 통산 기록과 최고 속도 신기록(PB)이 이어지며, 6대 공식 능력치 PNG 카드로 바로 저장할 수 있습니다.</p>
         </div>
       </div>
       <div class="cards-head-right">
@@ -301,19 +330,19 @@
 
   <section class="sheet">
     <div class="sec-title" style="margin-bottom:14px">
-      <span class="sec-idx">02</span>
+      <span class="sec-idx">03</span>
       <div>
-        <h2>팀 패스 네트워크 <span class="beta">BETA</span></h2>
-        <p class="sub">선 굵기는 패스 연결 횟수, 원 위치는 경기 중 평균 포지션을 나타냅니다.</p>
+        <h2>팀 패스 네트워크 <small id="passNetMeta"></small></h2>
+        <p class="sub">선 굵기는 패스 연결 횟수, 강조선은 수비 라인을 관통한 라인 브레이킹 패스 연결을 나타냅니다.</p>
       </div>
     </div>
     <div class="pass-grid" id="passNets"></div>
-    <p class="note">상공 드론 영상 특성상 공 크기가 작아 패스·소유 수치는 흐름 파악용 참고 지표로 활용해 주세요.</p>
+    <p class="note">상공 드론 영상 특성상 공 크기가 작아 패스·슈팅·소유 수치는 전술 흐름 파악용 지표로 활용해 주세요.</p>
   </section>
 
   <section class="sheet" id="reviewPanel">
     <div class="sec-title" style="margin-bottom:10px">
-      <span class="sec-idx">03</span>
+      <span class="sec-idx">04</span>
       <div>
         <h2>추적 검수 · 번호 교정</h2>
         <p class="sub">몸싸움으로 겹친 뒤 같은 팀 두 선수의 번호가 뒤바뀐 구간을 맞바꿉니다.</p>
@@ -436,7 +465,13 @@
         </div>
       </div>
       <div class="tac-side">
-        <div class="tac-card"><div class="tac-label">실시간 포지션 맵 <small id="tMapSize"></small></div><canvas id="tMap"></canvas></div>
+        <div class="tac-card">
+          <div class="tac-label" style="display:flex;justify-content:space-between;align-items:center">
+            <span>실시간 공간 지배 · 포지션 맵 <small id="tMapSize"></small></span>
+            <button type="button" class="brf-cam on" id="tPcBtn" aria-pressed="true">피치 컨트롤</button>
+          </div>
+          <canvas id="tMap"></canvas>
+        </div>
         <div class="tac-card"><div class="tac-label">팀 맞대결 지표 <small>골키퍼 제외</small></div><div id="tH2H"></div></div>
         <div class="tac-card"><div class="tac-label">활동 거리 상위 선수 <small>현재 시각까지</small></div><div id="tTop"></div></div>
       </div>

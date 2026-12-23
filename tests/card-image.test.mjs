@@ -142,7 +142,10 @@ test('개인 선수 카드(1080×1440) 및 스쿼드 포스터(1600×가변): �
   const allText = pCard._texts.map(t => t.text).join(' | ');
   assert.ok(allText.includes('김민준'), '연결된 선수 실명 표시');
   assert.ok(allText.includes('PB 경신'), '개인 최고 속도 PB 배지 포함');
-  assert.ok(allText.includes('PAC') && allText.includes('STA') && allText.includes('DRI'), '5대 퍼포먼스 지수 포함');
+  for (const attr of ['PAC', 'SHO', 'PAS', 'DRI', 'DEF', 'PHY']) {
+    assert.ok(allText.includes(attr), `6대 공식 능력치 ${attr} 포함`);
+  }
+  assert.ok(allText.includes('xG'), '기대득점(xG) 지표 포함');
   // 모든 텍스트 좌표가 카드 캔버스 경계 안에 위치해야 함
   for (const t of pCard._texts) {
     assert.ok(t.x >= 0 && t.x <= 1080 && t.y >= 0 && t.y <= 1440, `텍스트 좌표 범위 내: ${t.text} (${t.x}, ${t.y})`);

@@ -367,30 +367,32 @@ export function renderPlayerCardCanvas(cardCtx, playerId, opts = {}) {
   ctx.fillStyle = '#141615';
   ctx.fillRect(M, midY + midH, IW, 2);
 
-  // 5-A) 좌측 5대 지수
+  // 5-A) 좌측 EPL / EA FC 6대 공식 능력치
   ctx.textAlign = 'left';
   ctx.fillStyle = '#5c605c';
   ctx.font = `800 18px ${FONT_NUM}`;
-  ctx.fillText('PERFORMANCE INDEX', M + 36, midY + 34);
+  ctx.fillText('EPL PERFORMANCE ATTRIBUTES', M + 36, midY + 32);
 
+  const ep = pf.epl || {};
   const bars = [
     ['PAC', '스피드', rt.pac],
-    ['STA', '활동량', rt.sta],
-    ['SPR', '폭발력', rt.spr],
-    ['PAS', '패스연계', rt.pas],
-    ['DRI', '볼관여', rt.dri],
+    ['SHO', '슈팅·위협', rt.sho ?? rt.spr],
+    ['PAS', '패스·전개', rt.pas],
+    ['DRI', '드리블', rt.dri],
+    ['DEF', '수비·압박', rt.def ?? rt.sta],
+    ['PHY', '피지컬', rt.phy ?? rt.sta],
   ];
   bars.forEach(([code, kor, val], idx) => {
-    const ry = midY + 80 + idx * 60;
+    const ry = midY + 72 + idx * 51;
     ctx.textAlign = 'left';
     ctx.fillStyle = '#121413';
-    ctx.font = `800 24px ${FONT_NUM}`;
+    ctx.font = `800 23px ${FONT_NUM}`;
     ctx.fillText(code, M + 36, ry);
     ctx.fillStyle = '#5c605c';
-    ctx.font = `700 18px ${FONT_UI}`;
+    ctx.font = `700 17px ${FONT_UI}`;
     ctx.fillText(kor, M + 84, ry);
 
-    const barX = M + 162, barW = splitX - barX - 78, barH = 14;
+    const barX = M + 162, barW = splitX - barX - 78, barH = 13;
     ctx.fillStyle = '#eae8e1';
     ctx.fillRect(barX, ry - barH / 2, barW, barH);
     ctx.fillStyle = val >= 88 ? '#121413' : teamCol;
@@ -402,19 +404,19 @@ export function renderPlayerCardCanvas(cardCtx, playerId, opts = {}) {
 
     ctx.textAlign = 'right';
     ctx.fillStyle = '#121413';
-    ctx.font = `italic 800 34px ${FONT_NUM}`;
+    ctx.font = `italic 800 32px ${FONT_NUM}`;
     ctx.fillText(String(val), splitX - 26, ry + 1);
   });
 
-  // 5-B) 우측 2×3 실측 텔레메트리 격자
+  // 5-B) 우측 2×3 EPL 실측 텔레메트리 격자
   const rightW = CW - M - splitX, cellW = rightW / 2, cellH = midH / 3;
   const stats = [
-    ['활동 거리', `${Math.round(p.distance)}`, 'm'],
-    ['분당 페이스', `${rt.mPerMin}`, 'm/분'],
+    ['활동 거리 · 페이스', `${Math.round(p.distance)}m · ${rt.mPerMin}m/분`, ''],
     ['최고 스피드', `${rt.kmh.toFixed(1)}`, 'km/h'],
-    ['전력질주', `${p.sprints}`, '회'],
-    ['볼 터치 · 소유', `${p.touches}회 · ${p.possession.toFixed(0)}초`, ''],
-    ['패스 보냄 / 받음', `${p.passes} / ${p.received}`, ''],
+    ['슈팅 · 기대득점(xG)', `${ep.shots || 0}회 · ${(ep.xg || 0).toFixed(2)} xG`, ''],
+    ['패스 성공 · 라인돌파', `${ep.passAccPct ?? 0}% · ${(ep.lineBreakingPasses || 0) + (ep.progressivePasses || 0)}전진`, ''],
+    ['볼 리커버리 · 압박', `${ep.recoveries || 0}탈취 · ${ep.pressingActions || 0}압박`, ''],
+    ['스프린트 · 가감속', `${p.sprints}회 · ${(ep.accelerations || 0) + (ep.decelerations || 0)}버스트`, ''],
   ];
   stats.forEach(([lab, numStr, unit], idx) => {
     const col = idx % 2, row = Math.floor(idx / 2);
@@ -644,11 +646,12 @@ export function renderSquadPosterCanvas(cardCtx, opts = {}) {
     ctx.fillRect(x + 18, gTop + gH, cardW - 36, 1.5);
     ctx.fillRect(x + cardW / 2, gTop, 1, gH);
 
+    const ep = pf.epl || {};
     const cells = [
       ['활동 거리', `${Math.round(p.distance)} m`],
       ['최고 스피드', `${rt.kmh.toFixed(1)} km/h`],
-      ['전력질주', `${p.sprints}회`],
-      ['패스 / 터치', `${p.passes}패스 · ${p.touches}회`],
+      ['패스 / 전진', `${ep.passAccPct ?? 0}% · ${(ep.lineBreakingPasses || 0) + (ep.progressivePasses || 0)}회`],
+      ['슈팅·xG / 탈취', `${(ep.xg || 0).toFixed(2)}xG · ${ep.recoveries || 0}탈취`],
     ];
     cells.forEach(([cl, cv], ci) => {
       const cx0 = x + (ci % 2 === 0 ? 18 : cardW / 2 + 12);

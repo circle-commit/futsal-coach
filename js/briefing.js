@@ -5,6 +5,7 @@
 import { possession } from './track.js';
 import { reviewBreakIndices } from './stats.js';
 import { computeTactics, convexHull, polyArea } from './tactics.js';
+import { computeEplAnalytics } from './epl-analytics.js';
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const r1 = v => Math.round(v * 10) / 10;
@@ -171,22 +172,37 @@ function extractDribbleCarries(R) {
   return carries.sort((a, b) => b.meters - a.meters).slice(0, 3);
 }
 
-// 풋살 5대 퍼포먼스 지수 (55~99 스케일: 중·고등학생 매치 카드용 EA FC / Opta 감성)
-function calcRatings(p, durMin, areaRatio) {
+// EPL / EA FC 규격 6대 공식 퍼포먼스 능력치 (PAC·SHO·PAS·DRI·DEF·PHY, 55~98 스케일 + 하위 호환용 STA·SPR 유지)
+function calcRatings(p, ep, posCode, defDepth, durMin, areaRatio) {
   const kmh = p.topSpeed * 3.6;
   const mPerMin = durMin > 0 ? p.distance / durMin : 0;
   const sprPer5 = durMin > 0 ? (p.sprints / durMin) * 5 : 0;
-  const linkPer5 = durMin > 0 ? ((p.passes + p.received) / durMin) * 5 : 0;
-  const touchPer5 = durMin > 0 ? ((p.touches + p.possession * 0.4) / durMin) * 5 : 0;
+  const hsrPer5 = durMin > 0 ? ((ep?.hsrMeters || 0) / durMin) * 5 : 0;
+  const burstPer5 = durMin > 0 ? (((ep?.accelerations || 0) + (ep?.decelerations || 0)) / durMin) * 5 : 0;
+  const linkPer5 = durMin > 0 ? ((p.passes + p.received + (ep?.lineBreakingPasses || 0) * 1.6 + (ep?.progressivePasses || 0) * 1.1 + (ep?.keyPasses || 0) * 2.0) / durMin) * 5 : 0;
+  const touchPer5 = durMin > 0 ? ((p.touches + p.possession * 0.4 + (ep?.progressiveCarries || 0) * 1.8) / durMin) * 5 : 0;
+  const defPer5 = durMin > 0 ? (((ep?.interceptions || 0) * 2.1 + (ep?.recoveries || 0) * 1.4 + (ep?.pressingActions || 0) * 1.3 + (ep?.highTurnovers || 0) * 1.5 + (ep?.counterPressWins || 0) * 1.5) / durMin) * 5 : 0;
+  const shoScore = (ep?.shots || 0) * 4.2 + (ep?.shotsOnTarget || 0) * 4.5 + (ep?.xg || 0) * 26 + ((ep?.maxShotKmh || 0) > 25 ? (ep.maxShotKmh - 25) * 0.28 : 0) + (ep?.boxTouches || 0) * 1.5 + (ep?.xtTotal || 0) * 18;
 
   const scale = (val, lo, hi) => Math.round(clamp(58 + ((val - lo) / Math.max(1e-6, hi - lo)) * 39, 55, 98));
-  const pac = scale(kmh, 13, 28);
+  const pac = scale(kmh * 0.82 + Math.min(10, hsrPer5 * 0.12), 11, 26);
   const sta = scale(mPerMin, 45, 125);
   const spr = scale(sprPer5, 1, 22);
-  const pas = scale(linkPer5, 0.5, 14);
-  const dri = scale(touchPer5 + areaRatio * 8, 2, 26);
-  const ovr = Math.round(pac * 0.24 + sta * 0.26 + spr * 0.18 + pas * 0.16 + dri * 0.16);
-  return { ovr, pac, sta, spr, pas, dri, mPerMin: r1(mPerMin), kmh: r1(kmh) };
+  const sho = scale(shoScore + (1 - defDepth) * 3.5, 1.0, 26);
+  const pas = scale(linkPer5 + ((ep?.passAccPct || 0) * 0.06) + (ep?.xtPass || 0) * 16, 2.0, 21);
+  const dri = scale(touchPer5 + areaRatio * 8 + (ep?.xtCarry || 0) * 16, 2.0, 28);
+  const def = scale(defPer5 + defDepth * 7.5 + (posCode === 'GK' ? 10 : 0), 2.0, 22);
+  const phy = Math.round(clamp(sta * 0.52 + spr * 0.26 + scale(burstPer5, 1, 24) * 0.22, 55, 98));
+
+  let ovr;
+  if (posCode === 'GK' || posCode === 'DF') {
+    ovr = Math.round(def * 0.28 + phy * 0.24 + pas * 0.20 + pac * 0.13 + dri * 0.09 + sho * 0.06);
+  } else if (posCode === 'ST' || posCode === 'LW' || posCode === 'RW') {
+    ovr = Math.round(sho * 0.23 + pac * 0.24 + dri * 0.22 + pas * 0.15 + phy * 0.11 + def * 0.05);
+  } else {
+    ovr = Math.round(pas * 0.23 + dri * 0.20 + phy * 0.20 + pac * 0.14 + def * 0.13 + sho * 0.10);
+  }
+  return { ovr: clamp(ovr, 55, 98), pac, sho, pas, dri, def, phy, sta, spr, mPerMin: r1(mPerMin), kmh: r1(kmh) };
 }
 
 // 평균 위치와 자기 진영 방향(ownGoalLeft)으로 풋살/축구 전술 포지션 판정
@@ -203,11 +219,13 @@ function classifyPosition(p, isGk, ownLeft, meanX, meanY, L, W) {
 }
 
 const ARCHETYPES = [
+  { key: 'shot', tag: '박스 피니셔', desc: '과감한 슈팅과 박스 침투로 기대득점(xG)을 창출' },
   { key: 'speed', tag: '라인 브레이커', desc: '폭발적인 최고 속도로 수비 뒷공간을 타격' },
   { key: 'stamina', tag: '박스 투 박스 엔진', desc: '공수 전 구역을 쉼 없이 커버하는 활동량' },
-  { key: 'pass', tag: '빌드업 마에스트로', desc: '패스 연결의 중심축이 되는 볼 배급' },
+  { key: 'pass', tag: '빌드업 마에스트로', desc: '전진·라인 브레이킹 패스로 공격을 전개' },
+  { key: 'press', tag: '볼 위닝 프레서', desc: '강한 압박과 인터셉트로 상대 공격을 차단' },
   { key: 'sprint', tag: '하이프레싱 러너', desc: '반복적인 스프린트로 공수 전환을 주도' },
-  { key: 'control', tag: '볼 키핑 스페셜리스트', desc: '높은 볼 터치와 소유로 템포를 조율' },
+  { key: 'control', tag: '볼 키핑 스페셜리스트', desc: '높은 볼 터치와 탈압박 운반으로 템포를 조율' },
   { key: 'space', tag: '공간 크리에이터', desc: '넓은 활동 반경으로 팀의 패스 길을 개척' },
   { key: 'defense', tag: '수비 밸런서', desc: '후방 라인을 안정적으로 지키는 수비 헌신' },
 ];
@@ -223,10 +241,28 @@ export function computeBriefing(R, opts = {}) {
   const P = R.players, [L, W] = R.court, N = R.ball.length / 2, dt = R.dt;
   const durMin = Math.max(0.1, R.duration / 60);
   const tc = computeTactics(R);
+  const epl = computeEplAnalytics(R, tc);
   const speeds = computeFrameSpeeds(R);
   const sprintData = extractSprintEvents(R, speeds);
   const buildups = extractPassChains(R);
   const carries = extractDribbleCarries(R);
+  const shotHighlights = [...epl.shots]
+    .sort((a, b) => (b.xg * 40 + b.kmh * 0.4 + (b.onTarget ? 10 : 0)) - (a.xg * 40 + a.kmh * 0.4 + (a.onTarget ? 10 : 0)))
+    .slice(0, 3)
+    .map(sh => ({
+      kind: 'shot',
+      playerId: sh.playerId,
+      team: sh.team,
+      start: r1(Math.max(0, sh.t - 0.8)),
+      end: r1(Math.min(R.duration, sh.endT + 1.4)),
+      peakT: sh.t,
+      seekT: r1(Math.max(0, sh.t - 2.0)),
+      kmh: sh.kmh,
+      xg: sh.xg,
+      onTarget: sh.onTarget,
+      outcomeKo: sh.outcomeKo,
+      shot: sh,
+    }));
 
   // 선수별 평균 위치 & 활동 반경(샘플링 볼록 껍질 면적)
   const step = Math.max(1, Math.floor(N / 300));
@@ -289,22 +325,27 @@ export function computeBriefing(R, opts = {}) {
   // 모든 선수가 각자 돋보이는 플레이 스타일 아키타입 배정 (팀/경기 내 상대 강점 기반)
   const maxBy = fn => Math.max(1e-6, ...P.map(fn));
   const mDist = maxBy(p => p.distance), mSpd = maxBy(p => p.topSpeed), mSpr = maxBy(p => p.sprints);
-  const mPass = maxBy(p => p.passes + p.received), mCtrl = maxBy(p => p.touches + p.possession * 0.5);
+  const mPass = maxBy(p => p.passes + p.received + (epl.players[p.id]?.lineBreakingPasses || 0) * 2), mCtrl = maxBy(p => p.touches + p.possession * 0.5);
+  const mShot = Math.max(1e-6, ...epl.players.map(ep => ep.shots + ep.xg * 3));
+  const mPress = Math.max(1e-6, ...epl.players.map(ep => ep.interceptions * 2 + ep.recoveries + ep.pressingActions));
   const mArea = Math.max(1e-6, ...geom.map(g => g.coverArea));
 
   const usedArch = new Map();
   const profiles = P.map((p, pid) => {
     const g = geom[pid];
+    const ep = epl.players[pid];
     const isGk = tc.gk[p.team] === p.id;
     const ownLeft = tc.ownGoalLeft[p.team] ?? (g.meanX < L / 2);
     const pos = classifyPosition(p, isGk, ownLeft, g.meanX, g.meanY, L, W);
-    const ratings = calcRatings(p, durMin, g.areaRatio);
     const defDepth = ownLeft ? 1 - g.meanX / L : g.meanX / L;
+    const ratings = calcRatings(p, ep, pos.code, defDepth, durMin, g.areaRatio);
 
     const scores = {
+      shot: ep.shots > 0 ? ((ep.shots + ep.xg * 3) / mShot) * 0.98 : 0,
       speed: p.topSpeed / mSpd,
       stamina: p.distance / mDist,
-      pass: (p.passes + p.received) > 0 ? (p.passes + p.received) / mPass : 0,
+      pass: (p.passes + p.received) > 0 ? (p.passes + p.received + ep.lineBreakingPasses * 2) / mPass : 0,
+      press: (ep.interceptions + ep.recoveries + ep.pressingActions) > 0 ? ((ep.interceptions * 2 + ep.recoveries + ep.pressingActions) / mPress) * 0.95 : 0,
       sprint: p.sprints > 0 ? p.sprints / mSpr : 0,
       control: (p.touches + p.possession * 0.5) > 0 ? (p.touches + p.possession * 0.5) / mCtrl : 0,
       space: g.coverArea / mArea,
@@ -318,10 +359,11 @@ export function computeBriefing(R, opts = {}) {
     })[0];
     if (!isGk) usedArch.set(bestArch.key, (usedArch.get(bestArch.key) || 0) + 1);
 
+    const myShot = shotHighlights.find(sh => sh.playerId === pid);
     const mySprints = sprintData.perPlayer[pid];
     const myCarry = carries.find(c => c.playerId === pid);
     const myBuildup = buildups.find(b => b.players.includes(pid));
-    const bestMoment = mySprints[0] || myCarry || myBuildup || null;
+    const bestMoment = myShot || mySprints[0] || myCarry || myBuildup || null;
 
     return {
       playerId: pid,
@@ -329,6 +371,7 @@ export function computeBriefing(R, opts = {}) {
       position: pos,
       archetype: isGk ? { key: 'gk', tag: '라스트 가디언', desc: '골문과 후방 빌드업의 시작점을 책임지는 수문장' } : bestArch,
       ratings,
+      epl: ep,
       coverArea: Math.round(g.coverArea),
       meanPos: [r1(g.meanX), r1(g.meanY)],
       bestPartner: bestPartnerOf(pid),
@@ -338,8 +381,9 @@ export function computeBriefing(R, opts = {}) {
     };
   });
 
-  // 경기 전체 대표 명장면 타임라인 (최대 8개: TOP 스프린트 3 + 패스 빌드업 3 + 드리블 돌파 2, 시간순 또는 임팩트순)
+  // 경기 전체 대표 명장면 타임라인 (슈팅/xG + TOP 스프린트 + 패스 빌드업 + 드리블 돌파)
   const highlights = [
+    ...shotHighlights,
     ...sprintData.top,
     ...buildups,
     ...carries.slice(0, 2),
@@ -354,5 +398,5 @@ export function computeBriefing(R, opts = {}) {
     }
   }
 
-  return { tactics: tc, speeds, profiles, highlights, topDuo };
+  return { tactics: tc, epl, speeds, profiles, highlights, topDuo };
 }

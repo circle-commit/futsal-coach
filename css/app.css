@@ -825,6 +825,7 @@ canvas.board { width: 100%; display: block; border-radius: 4px; border: 1.5px so
   display: flex; justify-content: space-between; align-items: center; color: #8c918d;
 }
 .brf-hl-tag { letter-spacing: 0.04em; color: var(--volt); }
+.brf-hl-tag.shot { color: #ff5c8a; }
 .brf-hl-tag.buildup { color: #7dd3fc; }
 .brf-hl-tag.carry { color: #fbbf24; }
 .brf-hl b { font-size: 13.5px; color: #fff; }
@@ -880,9 +881,49 @@ canvas.board { width: 100%; display: block; border-radius: 4px; border: 1.5px so
 .pcard-export-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 4px; }
 .pcard-export-row .btn { font-size: 12.5px; padding: 9px 10px; }
 
+/* EPL 공식 매치 분석 보드 & 슈팅 맵 */
+.epl-notes {
+  background: var(--ink); color: #e8ece9; border-left: 5px solid var(--volt);
+  border-radius: 3px; padding: 12px 16px; margin: 12px 0 18px;
+  display: flex; flex-direction: column; gap: 5px; font-size: 13.5px; line-height: 1.5;
+}
+.epl-notes b { color: var(--volt); font-family: var(--font-num); letter-spacing: 0.06em; font-size: 12.5px; }
+.epl-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 22px; align-items: start; }
+.epl-col h3 { margin: 0 0 10px; font-size: 14.5px; color: var(--ink); display: flex; justify-content: space-between; align-items: baseline; }
+.epl-col h3 small { font-weight: 600; color: var(--muted); font-size: 12px; }
+.epl-h2h-wrap { display: flex; flex-direction: column; gap: 8px; border: 1.5px solid var(--line); border-radius: 3px; padding: 12px 14px; background: #faf9f5; }
+.epl-row { display: flex; flex-direction: column; gap: 4px; }
+.epl-row-top { display: grid; grid-template-columns: 88px 1fr 88px; align-items: baseline; font-size: 12.5px; }
+.epl-row-top b { font-family: var(--font-num); font-size: 17px; font-weight: 800; color: var(--ink); font-variant-numeric: tabular-nums; }
+.epl-row-top b:last-child { text-align: right; }
+.epl-row-top span { text-align: center; font-weight: 700; color: #464b47; font-size: 12px; }
+.epl-dual-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; height: 7px; }
+.epl-dual-bar > div { background: #e5e3db; border-radius: 1px; overflow: hidden; display: flex; }
+.epl-dual-bar > div.left { justify-content: flex-end; }
+.epl-dual-bar i { display: block; height: 100%; }
+
+.epl-channels { display: flex; flex-direction: column; gap: 8px; }
+.epl-ch-card { border: 1.5px solid var(--line); border-radius: 3px; padding: 10px 12px; background: #fff; }
+.epl-ch-head { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 800; margin-bottom: 6px; }
+.epl-ch-bars { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.epl-ch-cell { background: #f4f3ee; border: 1px solid #dfddd4; border-radius: 2px; padding: 6px 8px; text-align: center; }
+.epl-ch-cell small { display: block; font-size: 11px; color: var(--muted); font-weight: 700; }
+.epl-ch-cell b { font-family: var(--font-num); font-size: 18px; font-weight: 800; color: var(--ink); }
+#eplXgChart { width: 100%; display: block; border: 1.5px solid var(--line); border-radius: 3px; background: #faf9f5; }
+
+/* 카드 6대 능력치 배지 & 5단계 속도 존 바 */
+.card-ovr-pill {
+  margin-left: auto; font-family: var(--font-num); font-size: 15px; font-weight: 800;
+  background: var(--ink); color: #fff; padding: 2px 8px; border-radius: 2px; white-space: nowrap;
+}
+.card-ovr-pill.elite { background: var(--volt); color: var(--volt-ink); border: 1px solid var(--ink); }
+.zone-bar { display: flex; height: 6px; border-radius: 1px; overflow: hidden; background: #e6e4dc; margin: 4px 0 2px; gap: 1px; }
+.zone-bar i { display: block; height: 100%; }
+.zone-leg { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--muted); font-weight: 600; margin-bottom: 6px; }
+
 /* 반응형 */
 @media (max-width: 1020px) {
-  .poster-board, .brf-grid, .tac-grid, .bento2 { grid-template-columns: 1fr; }
+  .poster-board, .brf-grid, .tac-grid, .bento2, .epl-grid { grid-template-columns: 1fr; }
   .scoreboard { border-left: none; border-top: 1.5px solid #2c302e; }
   .scoreboard.light-board { grid-template-columns: repeat(2, 1fr); }
   .brf-top, .tac-top, .area-row { grid-template-columns: 1fr; }

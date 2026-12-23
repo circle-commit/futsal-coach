@@ -5,6 +5,9 @@ import { fit, drawCourt, courtHeight, heatCanvas, fmtTime } from './court.js';
 import { homography, applyH } from './vision.js';
 import { findReviewSegments, swapPlayerSegment, REVIEW_REASONS, REVIEW_RULES } from './review.js';
 import * as reviewApi from './review.js'; // compareReviewResults는 엔진에 새로 들어오는 중: 아직 없어도 화면이 깨지지 않게 이름공간으로 읽는다
+import { computeTactics } from './tactics.js';
+import { computeEplAnalytics, computePitchControlAt } from './epl-analytics.js';
+import { computeBriefing } from './briefing.js';
 
 // 이 화면의 세션 저장·삭제는 한 줄로 세운다: 이름 고르기와 교정·취소·복원·지우기가 서로 덮어쓰지 않게 (다시 그려도 이어짐).
 // 줄 안의 작업은 화면이 가진 s가 아니라 저장소의 최신 세션을 다시 읽어 그 위에 고친다. 세션이 지워졌으면 저장하지 않는다(되살리지 않음).
@@ -28,9 +31,12 @@ export async function renderSession(id, opts = {}) {
   if (left) return false;
   if (!s) throw new Error('이 수업 기록을 찾을 수 없어요');
   const R = s.result, P = R.players, [L, W] = R.court, dt = R.dt, N = P[0].path.length / 2, T = R.teams;
+  const tcData = computeTactics(R);
+  const epl = computeEplAnalytics(R, tcData);
+  const brf = computeBriefing(R, { assign: s.assign, currentSessionId: s.id, currentDate: s.date });
   const color = p => T[p.team].color, num = p => p.label.split(' ').pop();
   const label = p => kids.find(k => k.id === s.assign[p.id])?.name || p.label;
-  let sel = opts.sel ?? null, busy = false; const show = { trail: true, ball: true, heat: false };
+  let sel = opts.sel ?? null, busy = false; const show = { trail: true, ball: true, heat: false, pc: false };
 
   $('#sTitle').textContent = s.title;
   $('#toBriefing').href = '#b-' + id;
@@ -134,11 +140,38 @@ export async function renderSession(id, opts = {}) {
     }
   }
 
-  // ---------- 전술 보드 ----------
+  // ---------- 전술 보드 (피치 컨트롤 보로노이 오버레이 지원) ----------
   const board = $('#board'), heatCache = new Map();
   const heatOf = key => { if (!heatCache.has(key)) heatCache.set(key, heatCanvas(key === 'all' ? P.map(p => p.path) : [P[key].path], L, W)); return heatCache.get(key); };
+  function drawPitchControlOverlay(ctx, pad, sc, i) {
+    const pc = computePitchControlAt(R, tcData, i, 30, 15);
+    if (pc.teamA == null || pc.teamB == null) return;
+    const colA = T[pc.teamA]?.color || '#1b7fdb', colB = T[pc.teamB]?.color || '#d62872';
+    const cw = (L * sc) / pc.gx, ch = (W * sc) / pc.gy;
+    ctx.save();
+    for (let r = 0; r < pc.gy; r++) {
+      for (let c = 0; c < pc.gx; c++) {
+        const probA = pc.grid[r * pc.gx + c];
+        const strength = Math.abs(probA - 0.5) * 2;
+        if (strength < 0.08) continue;
+        ctx.fillStyle = probA >= 0.5 ? colA : colB;
+        ctx.globalAlpha = Math.min(0.46, 0.08 + strength * 0.36);
+        ctx.fillRect(pad + c * cw, pad + r * ch, cw + 0.6, ch + 0.6);
+      }
+    }
+    ctx.globalAlpha = 0.92;
+    ctx.fillStyle = '#121413';
+    ctx.fillRect(pad + 6, pad + 6, 178, 22);
+    ctx.font = '800 12px "Barlow Condensed", "Pretendard Variable", sans-serif';
+    ctx.fillStyle = '#c8f904';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`공간 지배  ${T[pc.teamA]?.name || 'A'} ${pc.shareA}% : ${pc.shareB}% ${T[pc.teamB]?.name || 'B'}`, pad + 13, pad + 17.5);
+    ctx.restore();
+  }
   function drawBoard(i) {
     const w = board.clientWidth, ctx = fit(board, w, courtHeight(w, L, W)), { X, s: sc, pad } = drawCourt(ctx, w, L, W);
+    if (show.pc) drawPitchControlOverlay(ctx, pad, sc, i);
     if (show.heat) ctx.drawImage(heatOf(sel ?? 'all'), pad, pad, L * sc, W * sc);
     for (const p of P) {
       const dim = sel != null && sel !== p.id, focused = sel === p.id;
@@ -248,7 +281,7 @@ export async function renderSession(id, opts = {}) {
       });
     } catch (e) { if (!left) rvMsg('이름을 저장하지 못했어요: ' + e.message, true); }
     if (left) return;
-    renderCards(); redraw(); drawPassNets(); renderReview(); renderCompare();
+    renderEplSection(); renderCards(); redraw(); drawPassNets(); renderReview(); renderCompare();
   }
   // ---------- 선수 카드 PNG 저장 ----------
   let cardBusy = false;
@@ -302,11 +335,228 @@ export async function renderSession(id, opts = {}) {
     }
   };
 
+  // ---------- EPL 공식 매치 분석 보드 · 슈팅 맵(xG) · 누적 xG 차트 ----------
+  let shotHitBoxes = [];
+  const shotMapCv = $('#eplShotMap');
+  if (shotMapCv) {
+    shotMapCv.style.cursor = 'pointer';
+    shotMapCv.onclick = e => {
+      if (!shotHitBoxes.length) return;
+      const rect = shotMapCv.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      let hit = null, bestD = 22;
+      for (const hb of shotHitBoxes) {
+        const d = Math.hypot(mx - hb.x, my - hb.y);
+        if (d < bestD) { bestD = d; hit = hb.shot; }
+      }
+      if (hit) {
+        setT(Math.max(0, hit.t - 1.0));
+        sel = hit.playerId;
+        renderCards();
+        redraw();
+      }
+    };
+  }
+
+  function renderEplSection() {
+    const notesEl = $('#eplNotes'), boardEl = $('#eplStatsBoard'), chEl = $('#eplChannels');
+    if (!boardEl) return;
+
+    // 1) 자동 전술 코칭 인사이트 3줄
+    if (notesEl) {
+      const namedNotes = (epl.coachingNotes || []).map(line => {
+        let out = line;
+        for (const p of P) {
+          if (label(p) !== p.label) out = out.replaceAll(p.label, `${label(p)}(${p.label})`);
+        }
+        return out;
+      });
+      notesEl.hidden = !namedNotes.length;
+      notesEl.innerHTML = `<b>EPL TACTICAL INSIGHTS · 수업 전 브리핑 포인트</b>` + namedNotes.map(n => `<div>• ${esc(n)}</div>`).join('');
+    }
+
+    // 2) 두 주요 팀 EPL 10대 매치 스탯 비교표
+    const [tA, tB] = tcData.teams;
+    if (tA == null || tB == null) {
+      const only = epl.teams[0];
+      boardEl.innerHTML = only
+        ? `<p class="note">단일 팀 세션 · 슈팅 <b>${only.shots}회 (${only.xg.toFixed(2)} xG)</b> · 패스 성공률 <b>${only.passAccPct}%</b> · 전진 패스 <b>${only.progressivePasses}회</b></p>`
+        : '<p class="empty">집계할 팀 데이터가 부족합니다.</p>';
+    } else {
+      const A = epl.teams[tA], B = epl.teams[tB];
+      const rows = [
+        { lab: '볼 점유율', va: `${A.possessionPct}%`, vb: `${B.possessionPct}%`, na: A.possessionPct, nb: B.possessionPct },
+        { lab: '기대득점 (xG)', va: A.xg.toFixed(2), vb: B.xg.toFixed(2), na: A.xg || 0.01, nb: B.xg || 0.01 },
+        { lab: '슈팅 (유효슈팅)', va: `${A.shots} (${A.shotsOnTarget})`, vb: `${B.shots} (${B.shotsOnTarget})`, na: A.shots, nb: B.shots },
+        { lab: '패스 성공률', va: `${A.passAccPct}% (${A.passes})`, vb: `${B.passAccPct}% (${B.passes})`, na: A.passAccPct, nb: B.passAccPct },
+        { lab: '라인 브레이킹 · 전진 패스', va: `${A.lineBreakingPasses} · ${A.progressivePasses}`, vb: `${B.lineBreakingPasses} · ${B.progressivePasses}`, na: A.lineBreakingPasses + A.progressivePasses, nb: B.lineBreakingPasses + B.progressivePasses },
+        { lab: '기대 위협도 (xT)', va: A.xt.toFixed(2), vb: B.xt.toFixed(2), na: A.xt, nb: B.xt },
+        { lab: '파이널 서드 진입 · 박스 터치', va: `${A.finalThirdEntries} · ${A.boxTouches}`, vb: `${B.finalThirdEntries} · ${B.boxTouches}`, na: A.finalThirdEntries + A.boxTouches, nb: B.finalThirdEntries + B.boxTouches },
+        { lab: '공간 지배율 · 필드 틸트', va: `${A.pitchControlPct}% · ${A.fieldTiltPct}%`, vb: `${B.pitchControlPct}% · ${B.fieldTiltPct}%`, na: A.pitchControlPct, nb: B.pitchControlPct },
+        { lab: '볼 리커버리 · 인터셉트', va: `${A.recoveries} (${A.interceptions})`, vb: `${B.recoveries} (${B.interceptions})`, na: A.recoveries, nb: B.recoveries },
+        {
+          lab: '압박 강도 (PPDA · 전방탈취)',
+          va: `${A.ppda != null ? A.ppda : '–'} (${A.highTurnovers}회)`,
+          vb: `${B.ppda != null ? B.ppda : '–'} (${B.highTurnovers}회)`,
+          // PPDA는 낮을수록 강한 압박이므로 역수로 막대 길이 표현
+          na: A.ppda != null ? 1 / Math.max(0.5, A.ppda) : 0.2,
+          nb: B.ppda != null ? 1 / Math.max(0.5, B.ppda) : 0.2,
+        },
+      ];
+      boardEl.innerHTML = `<div class="epl-row-top" style="padding-bottom:6px;border-bottom:1.5px solid #141615;margin-bottom:4px">
+          <b style="color:${A.color}">${esc(A.name)}</b><span>OPTICAL &amp; TRACKING METRICS</span><b style="color:${B.color}">${esc(B.name)}</b>
+        </div>` +
+        rows.map(r => {
+          const mx = Math.max(r.na, r.nb, 1e-6);
+          const wa = Math.round((r.na / mx) * 100), wb = Math.round((r.nb / mx) * 100);
+          return `<div class="epl-row">
+            <div class="epl-row-top"><b>${esc(r.va)}</b><span>${esc(r.lab)}</span><b>${esc(r.vb)}</b></div>
+            <div class="epl-dual-bar">
+              <div class="left"><i style="width:${wa}%;background:${A.color}"></i></div>
+              <div><i style="width:${wb}%;background:${B.color}"></i></div>
+            </div>
+          </div>`;
+        }).join('');
+    }
+
+    // 3) 좌·중·우 공격 진영 채널 카드
+    if (chEl) {
+      const targetTeams = tcData.teams.length ? tcData.teams : [0];
+      chEl.innerHTML = targetTeams.map(tid => {
+        const tm = epl.teams[tid];
+        if (!tm) return '';
+        const ch = tm.attackChannels;
+        return `<div class="epl-ch-card">
+          <div class="epl-ch-head">
+            <span><span class="dot" style="background:${tm.color}"></span> ${esc(tm.name)} (${tm.ownLeft ? '우측 골문 → 공격' : '← 좌측 골문 공격'})</span>
+            <span style="color:#5c605c">3구역 분포: 수비 ${tm.thirdPresencePct[0]}% · 중원 ${tm.thirdPresencePct[1]}% · 공격 ${tm.thirdPresencePct[2]}%</span>
+          </div>
+          <div class="epl-ch-bars">
+            <div class="epl-ch-cell"><small>좌측 채널</small><b>${ch.leftPct}%</b></div>
+            <div class="epl-ch-cell"><small>중앙 채널</small><b>${ch.centerPct}%</b></div>
+            <div class="epl-ch-cell"><small>우측 채널</small><b>${ch.rightPct}%</b></div>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    // 4) 슈팅 맵 (Opta Shot Map: 원 반지름 ∝ sqrt(xG))
+    if (shotMapCv) {
+      const sw = shotMapCv.clientWidth || 440;
+      const sctx = fit(shotMapCv, sw, courtHeight(sw, L, W)), { X } = drawCourt(sctx, sw, L, W);
+      shotHitBoxes = [];
+      const sumEl = $('#eplShotSum');
+      if (sumEl) {
+        const totXg = epl.shots.reduce((a, x) => a + x.xg, 0);
+        sumEl.textContent = `총 슈팅 ${epl.shots.length}회 · 합계 ${totXg.toFixed(2)} xG`;
+      }
+      if (!epl.shots.length) {
+        sctx.fillStyle = 'rgba(18,20,19,0.72)';
+        sctx.fillRect(sw / 2 - 135, courtHeight(sw, L, W) / 2 - 18, 270, 36);
+        sctx.fillStyle = '#e8ece9';
+        sctx.font = '700 12.5px "Pretendard Variable", Pretendard, sans-serif';
+        sctx.textAlign = 'center';
+        sctx.textBaseline = 'middle';
+        sctx.fillText('감지된 고속 슈팅 이벤트가 없습니다', sw / 2, courtHeight(sw, L, W) / 2);
+      } else {
+        for (const sh of epl.shots) {
+          const sx = X(sh.from[0]), sy = X(sh.from[1]);
+          const ex = X(sh.ballEnd[0]), ey = X(sh.ballEnd[1]);
+          const rad = 5.5 + Math.sqrt(sh.xg) * 14;
+          const tCol = T[sh.team]?.color || '#1b7fdb';
+
+          sctx.save();
+          sctx.strokeStyle = sh.onTarget ? '#c8f904' : 'rgba(255,255,255,0.52)';
+          sctx.lineWidth = sh.onTarget ? 2.2 : 1.5;
+          if (!sh.onTarget) sctx.setLineDash([4, 4]);
+          sctx.beginPath();
+          sctx.moveTo(sx, sy);
+          sctx.lineTo(ex, ey);
+          sctx.stroke();
+          sctx.restore();
+
+          sctx.beginPath();
+          sctx.arc(sx, sy, rad, 0, Math.PI * 2);
+          sctx.fillStyle = tCol + 'cc';
+          sctx.fill();
+          sctx.lineWidth = sh.onTarget ? 2.6 : 1.6;
+          sctx.strokeStyle = sh.onTarget ? '#c8f904' : '#ffffff';
+          sctx.stroke();
+
+          shotHitBoxes.push({ x: sx, y: sy, shot: sh });
+        }
+      }
+    }
+
+    // 5) 누적 xG 흐름 계단 차트 (xG Flow Chart)
+    const xgCv = $('#eplXgChart');
+    if (xgCv) {
+      const xw = xgCv.clientWidth || 440, xh = 148;
+      const xctx = fit(xgCv, xw, xh);
+      const padL = 38, padR = 14, padT = 16, padB = 24;
+      const plotW = Math.max(1, xw - padL - padR), plotH = xh - padT - padB;
+      let maxXg = 0.5;
+      for (const pts of epl.xgTimeline) for (const pt of pts) if (pt.xg > maxXg) maxXg = pt.xg;
+      maxXg *= 1.18;
+
+      const Xt = t => padL + (t / Math.max(0.1, R.duration)) * plotW;
+      const Yg = g => padT + (1 - g / maxXg) * plotH;
+
+      xctx.fillStyle = '#faf9f5';
+      xctx.fillRect(0, 0, xw, xh);
+      xctx.font = '700 11px "Barlow Condensed", sans-serif';
+      xctx.textAlign = 'right';
+      for (let step = 0; step <= 3; step++) {
+        const val = (maxXg * step) / 3;
+        const py = Math.round(Yg(val));
+        xctx.fillStyle = '#e5e3db';
+        xctx.fillRect(padL, py, plotW, 1);
+        xctx.fillStyle = '#5c605c';
+        xctx.fillText(val.toFixed(1), padL - 6, py + 4);
+      }
+      xctx.textAlign = 'center';
+      for (let m = 0; m * 60 <= R.duration; m++) {
+        xctx.fillStyle = '#5c605c';
+        xctx.fillText(`${m}분`, Xt(m * 60), xh - 6);
+      }
+
+      const drawTeams = tcData.teams.length ? tcData.teams : [0];
+      drawTeams.forEach((tid, idx) => {
+        const pts = epl.xgTimeline[tid] || [];
+        if (!pts.length) return;
+        const tCol = T[tid]?.color || '#121413';
+        xctx.beginPath();
+        pts.forEach((pt, j) => (j ? xctx.lineTo(Xt(pt.t), Yg(pt.xg)) : xctx.moveTo(Xt(pt.t), Yg(pt.xg))));
+        xctx.strokeStyle = tCol;
+        xctx.lineWidth = 2.4;
+        xctx.stroke();
+
+        for (const pt of pts) {
+          if (pt.shot) {
+            xctx.beginPath();
+            xctx.arc(Xt(pt.t), Yg(pt.xg), 4, 0, Math.PI * 2);
+            xctx.fillStyle = pt.shot.onTarget ? '#c8f904' : tCol;
+            xctx.fill();
+            xctx.strokeStyle = '#121413';
+            xctx.lineWidth = 1.4;
+            xctx.stroke();
+          }
+        }
+        const finalXg = pts[pts.length - 1]?.xg ?? 0;
+        xctx.font = '800 13px "Barlow Condensed", sans-serif';
+        xctx.textAlign = 'right';
+        xctx.fillStyle = tCol;
+        xctx.fillText(`${T[tid]?.name || ''} ${finalXg.toFixed(2)} xG`, xw - 14 - idx * 116, 14);
+      });
+    }
+  }
+
   function renderCards() {
     const el = $('#cards'); el.innerHTML = '';
     const sorted = [...P].sort((a, b) => b.distance - a.distance);
     sorted.forEach((p, idx) => {
       const rank = idx + 1, tc = color(p);
+      const pf = brf.profiles[p.id], rt = pf.ratings, ep = epl.players[p.id];
       const c = document.createElement('div'); c.className = 'card' + (sel === p.id ? ' sel' : '');
       c.style.setProperty('--tcol', tc);
       c.tabIndex = 0; c.setAttribute('role', 'button'); c.setAttribute('aria-pressed', sel === p.id);
@@ -315,15 +565,21 @@ export async function renderSession(id, opts = {}) {
       const mine = kids.filter(k => k.groupIds?.includes(s.groupId)), rest = kids.filter(k => !k.groupIds?.includes(s.groupId));
       const opts = `<optgroup label="${esc(org.group[s.groupId]?.name ?? '이 스쿼드')}">${mine.map(opt).join('')}</optgroup>` +
         (rest.length ? `<optgroup label="다른 스쿼드">${rest.map(k => `<option value="${k.id}" ${s.assign[p.id] === k.id ? 'selected' : ''}>${esc(k.name)} (${esc(k.groupIds.map(org.groupLabel).join(', '))})</option>`).join('')}</optgroup>` : '');
+      const zCols = ['#b9b7ae', '#7d8a82', '#3d8b63', '#1b7fdb', '#121413'];
+      const zBar = ep.zonePct.map((pct, zi) => `<i style="width:${Math.max(0, pct)}%;background:${zCols[zi]}" title="존 ${zi + 1}: ${ep.zoneMeters[zi]}m (${pct}%)"></i>`).join('');
       c.innerHTML = `<div class="nm"><span class="card-rank ${rank <= 2 ? 'r' + rank : ''}">${String(rank).padStart(2, '0')}</span><span class="dot" style="background:${tc}"></span>
-          <select aria-label="${esc(p.label)} 이름"><option value="">${esc(p.label)}</option>${opts}<option value="__new">+ 새 선수 추가…</option></select></div>
-        <div class="card-hero-stat"><span>활동 거리</span><b>${Math.round(p.distance)}<small>m</small></b></div>
-        <div class="bar"><i style="width:${(p.distance / maxD) * 100}%;background:${tc}"></i></div>
+          <select aria-label="${esc(p.label)} 이름"><option value="">${esc(p.label)}</option>${opts}<option value="__new">+ 새 선수 추가…</option></select>
+          <span class="card-ovr-pill${rt.ovr >= 86 ? ' elite' : ''}">${rt.ovr} ${esc(pf.position.code)}</span></div>
+        <div class="card-hero-stat"><span>활동 거리 · ${rt.mPerMin} m/분</span><b>${Math.round(p.distance)}<small>m</small></b></div>
+        <div class="zone-bar">${zBar}</div>
+        <div class="zone-leg"><span>걷기·조깅 ${ep.zonePct[0] + ep.zonePct[1]}%</span><span>러닝 ${ep.zonePct[2]}%</span><span>고속·질주 ${ep.hsrMeters}m</span></div>
         <div class="card-stats-grid">
           <div class="card-cell"><span>최고 스피드</span><b>${(p.topSpeed * 3.6).toFixed(1)} km/h</b></div>
-          <div class="card-cell"><span>전력질주</span><b>${p.sprints}회</b></div>
-          <div class="card-cell"><span>공 소유 <i class="beta" style="font-style:normal">BETA</i></span><b>${p.possession.toFixed(0)}초 · ${p.touches}회</b></div>
-          <div class="card-cell"><span>패스 보냄/받음</span><b>${p.passes} / ${p.received}</b></div>
+          <div class="card-cell"><span>슈팅 · 기대득점</span><b>${ep.shots}회 · ${ep.xg.toFixed(2)} xG</b></div>
+          <div class="card-cell"><span>패스 성공 · 전진</span><b>${ep.passAccPct}% · ${ep.lineBreakingPasses + ep.progressivePasses}전진</b></div>
+          <div class="card-cell"><span>볼 탈취 · 압박</span><b>${ep.recoveries}탈취 · ${ep.pressingActions}압박</b></div>
+          <div class="card-cell"><span>전력질주 · 가감속</span><b>${p.sprints}회 · ${ep.accelerations + ep.decelerations}버스트</b></div>
+          <div class="card-cell"><span>볼 터치 · 위협(xT)</span><b>${p.touches}회 · ${ep.xtTotal.toFixed(2)}</b></div>
         </div>
         <canvas aria-label="${esc(label(p))} 히트맵"></canvas>
         <button type="button" class="card-dl" aria-label="${esc(label(p))} 카드 PNG 저장">카드 PNG 저장</button>`;
@@ -537,24 +793,32 @@ export async function renderSession(id, opts = {}) {
         `${x.changed ? '<span class="cmp-badge">바뀜</span>' : ''}</th>${x.cells.map(([a, b], k) => cmpCell(COLS[k], a, b)).join('')}</tr>`).join('') + '</tbody>';
   }
 
-  // ---------- 패스 연결 ----------
+  // ---------- 패스 연결 (라인 브레이킹 패스 강조) ----------
   function drawPassNets() {
     const el = $('#passNets'); el.innerHTML = '';
+    const totLb = (epl.passes || []).filter(x => x.isLineBreaking).length;
+    if ($('#passNetMeta')) $('#passNetMeta').textContent = `라인 브레이킹 패스 총 ${totLb}회`;
     T.forEach((t, team) => {
       const ps = P.filter(p => p.team === team);
       if (ps.length < 2) return;
-      const f = document.createElement('figure'), passes = R.passes.filter(x => P[x.from].team === team);
-      f.innerHTML = `<figcaption>${esc(t.name)} · 패스 ${passes.length}번</figcaption><canvas></canvas>`;
+      const f = document.createElement('figure'), passes = (epl.passes || R.passes).filter(x => P[x.from].team === team);
+      const lbCount = passes.filter(x => x.isLineBreaking).length;
+      f.innerHTML = `<figcaption>${esc(t.name)} · 패스 ${passes.length}회 (라인돌파 ${lbCount}회 · 성공률 ${epl.teams[team]?.passAccPct ?? 0}%)</figcaption><canvas></canvas>`;
       el.append(f);
       const cv = f.querySelector('canvas'), w = cv.clientWidth, ctx = fit(cv, w, courtHeight(w, L, W)), { X } = drawCourt(ctx, w, L, W);
       const mean = p => { let sx = 0, sy = 0; for (let i = 0; i < N; i++) { sx += p.path[2 * i]; sy += p.path[2 * i + 1]; } return [X(sx / N), X(sy / N)]; };
-      const at = Object.fromEntries(ps.map(p => [p.id, mean(p)])), cnt = {};
-      passes.forEach(x => { const k = [x.from, x.to].sort((a, b) => a - b).join('-'); cnt[k] = (cnt[k] || 0) + 1; });
-      ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.fillStyle = '#fff'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      const at = Object.fromEntries(ps.map(p => [p.id, mean(p)])), cnt = {}, lbPair = {};
+      passes.forEach(x => {
+        const k = [x.from, x.to].sort((a, b) => a - b).join('-');
+        cnt[k] = (cnt[k] || 0) + 1;
+        if (x.isLineBreaking) lbPair[k] = (lbPair[k] || 0) + 1;
+      });
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       for (const [k, n] of Object.entries(cnt)) {
         const [a, b] = k.split('-').map(Number);
+        ctx.strokeStyle = lbPair[k] ? '#c8f904' : 'rgba(255,255,255,.85)';
         ctx.lineWidth = 1 + n * 1.5; ctx.beginPath(); ctx.moveTo(...at[a]); ctx.lineTo(...at[b]); ctx.stroke();
-        ctx.fillText(n, (at[a][0] + at[b][0]) / 2, (at[a][1] + at[b][1]) / 2 - 8);
+        ctx.fillText(lbPair[k] ? `${n} (LB ${lbPair[k]})` : String(n), (at[a][0] + at[b][0]) / 2, (at[a][1] + at[b][1]) / 2 - 8);
       }
       for (const p of ps) {
         const [x, y] = at[p.id];
@@ -581,7 +845,7 @@ export async function renderSession(id, opts = {}) {
     raf = requestAnimationFrame(loop);
   }
   raf = requestAnimationFrame(loop);
-  const onResize = () => { renderCards(); drawPassNets(); redraw(); };
+  const onResize = () => { renderEplSection(); renderCards(); drawPassNets(); redraw(); };
   addEventListener('resize', onResize);
   v.addEventListener('loadedmetadata', redraw);
   stop = () => { // 떠날 때 (맨 위 onLeave가 부름)
@@ -589,7 +853,7 @@ export async function renderSession(id, opts = {}) {
     v.removeEventListener('loadedmetadata', redraw); if (resume) v.removeEventListener('loadedmetadata', resume);
     v.pause();
   };
-  renderCards(); drawPassNets(); renderReview(); renderCompare();
+  renderEplSection(); renderCards(); drawPassNets(); renderReview(); renderCompare();
   if (opts.flash) rvMsg(opts.flash, false, true); // 저장 뒤 다시 그리면 알림으로 포커스 (키보드·화면 읽기 사용자)
   else if (!segErr && !canFix) rvMsg('같은 팀에 아이가 2명 이상일 때만 바꿀 수 있어요.');
   return true;

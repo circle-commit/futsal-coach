@@ -4,6 +4,7 @@ import * as store from './store.js';
 import { fit, drawCourt, courtHeight, fmtTime } from './court.js';
 import { homography, applyH } from './vision.js';
 import { computeTactics } from './tactics.js';
+import { computeEplAnalytics, computePitchControlAt } from './epl-analytics.js';
 
 const hexA = (hex, a) => hex + Math.round(a * 255).toString(16).padStart(2, '0');
 
@@ -13,7 +14,17 @@ export async function renderTactics(id) {
   if (!s) throw new Error('이 수업 기록을 찾을 수 없어요');
   const R = s.result, P = R.players, [L, W] = R.court, dt = R.dt, T = R.teams;
   const tc = computeTactics(R), [A, B] = tc.teams, N = tc.N;
-  let last = -1;
+  const epl = computeEplAnalytics(R, tc);
+  let last = -1, showPc = true;
+  const pcBtn = $('#tPcBtn');
+  if (pcBtn) {
+    pcBtn.onclick = () => {
+      showPc = !showPc;
+      pcBtn.classList.toggle('on', showPc);
+      pcBtn.setAttribute('aria-pressed', showPc);
+      last = -1;
+    };
+  }
   const name = p => kids.find(k => k.id === s.assign[p.id])?.name || p.label;
   const num = p => (tc.gk[p.team] === p.id ? 'GK' : p.label.split(' ').pop());
   const col = t => T[t].color;
@@ -53,13 +64,34 @@ export async function renderTactics(id) {
     }
   }
 
-  // ---------- 경기장 지도 ----------
+  // ---------- 경기장 지도 (피치 컨트롤 보로노이 공간 지배 맵 포함) ----------
+  let lastShareA = 50;
   function drawMap(i) {
-    const c = $('#tMap'), w = c.clientWidth, ctx = fit(c, w, courtHeight(w, L, W)), { X } = drawCourt(ctx, w, L, W);
+    const c = $('#tMap'), w = c.clientWidth, ctx = fit(c, w, courtHeight(w, L, W)), { X, s: sc, pad } = drawCourt(ctx, w, L, W);
+    if (showPc && A != null && B != null) {
+      const pc = computePitchControlAt(R, tc, i, 28, 14);
+      lastShareA = pc.shareA;
+      const cw = (L * sc) / pc.gx, ch = (W * sc) / pc.gy;
+      ctx.save();
+      for (let r = 0; r < pc.gy; r++) {
+        for (let colIdx = 0; colIdx < pc.gx; colIdx++) {
+          const probA = pc.grid[r * pc.gx + colIdx];
+          const strength = Math.abs(probA - 0.5) * 2;
+          if (strength < 0.08) continue;
+          ctx.fillStyle = probA >= 0.5 ? col(A) : col(B);
+          ctx.globalAlpha = Math.min(0.45, 0.08 + strength * 0.35);
+          ctx.fillRect(pad + colIdx * cw, pad + r * ch, cw + 0.5, ch + 0.5);
+        }
+      }
+      ctx.restore();
+    } else if (A != null && B != null) {
+      lastShareA = computePitchControlAt(R, tc, i, 18, 9).shareA;
+    }
     for (const t of [A, B]) {
+      if (t == null) continue;
       const h = tc.hulls[t]?.[i]; if (!h || h.length < 3) continue;
       ctx.beginPath(); h.forEach(([x, y], j) => (j ? ctx.lineTo(X(x), X(y)) : ctx.moveTo(X(x), X(y)))); ctx.closePath();
-      ctx.fillStyle = hexA(col(t), 0.22); ctx.fill(); ctx.strokeStyle = col(t); ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = hexA(col(t), showPc ? 0.10 : 0.22); ctx.fill(); ctx.strokeStyle = col(t); ctx.lineWidth = 2; ctx.stroke();
     }
     const bx = R.ball[2 * i];
     if (bx != null) { ctx.beginPath(); ctx.arc(X(bx), X(R.ball[2 * i + 1]), 4, 0, 7); ctx.fillStyle = '#fff'; ctx.fill(); }
@@ -71,13 +103,30 @@ export async function renderTactics(id) {
     }
   }
 
-  // ---------- 맞대결 ----------
-  const ROWS = [['폭', 'width', 'm', 1], ['깊이', 'depth', 'm', 1], ['차지한 면적', 'area', 'm²', 0], ['수비 라인', 'defLine', 'm', 1], ['뛴 거리', 'dist', 'km', 2], ['간격', 'compact', 'm', 1]];
+  // ---------- 맞대결 (EPL 공간 지배율 · 기대득점 · 라인브레이킹 추가) ----------
+  const ROWS = [
+    ['공간 지배율', 'pc', '%', 0],
+    ['기대득점(총합)', 'xg', 'xG', 2],
+    ['라인돌파 패스', 'lbp', '회', 0],
+    ['폭', 'width', 'm', 1],
+    ['깊이', 'depth', 'm', 1],
+    ['차지한 면적', 'area', 'm²', 0],
+    ['수비 라인', 'defLine', 'm', 1],
+    ['뛴 거리', 'dist', 'km', 2],
+    ['간격', 'compact', 'm', 1],
+  ];
   const teamDist = (t, i) => P.filter(p => p.team === t).reduce((a, p) => a + tc.cum[p.id][i], 0) / 1000;
+  function valOf(t, key, i) {
+    if (key === 'dist') return teamDist(t, i);
+    if (key === 'pc') return t === A ? lastShareA : 100 - lastShareA;
+    if (key === 'xg') return epl.teams[t]?.xg || 0;
+    if (key === 'lbp') return (epl.teams[t]?.lineBreakingPasses || 0) + (epl.teams[t]?.progressivePasses || 0);
+    return tc.metrics[t][key][i];
+  }
   function drawH2H(i) {
     if (B == null) { $('#tH2H').innerHTML = '<p class="empty">두 팀이 있어야 비교할 수 있어요.</p>'; return; }
     $('#tH2H').innerHTML = ROWS.map(([lab, key, unit, d]) => {
-      const a = key === 'dist' ? teamDist(A, i) : tc.metrics[A][key][i], b = key === 'dist' ? teamDist(B, i) : tc.metrics[B][key][i], mx = Math.max(a, b, 1e-6);
+      const a = valOf(A, key, i), b = valOf(B, key, i), mx = Math.max(a, b, 1e-6);
       return `<div class="h2h"><b>${a.toFixed(d)} ${unit}</b><div class="h2h-mid"><span>${lab}</span><div class="h2h-bars"><div class="l"><i style="width:${(a / mx) * 100}%;background:${col(A)}"></i></div><div><i style="width:${(b / mx) * 100}%;background:${col(B)}"></i></div></div></div><b>${b.toFixed(d)} ${unit}</b></div>`;
     }).join('');
   }

@@ -232,6 +232,15 @@ export async function renderBriefing(id) {
 
   // ---------- 하이라이트 타임라인 마커 & 명장면 카드 ----------
   function hlText(ev) {
+    if (ev.kind === 'shot') {
+      const tag = ev.onTarget ? 'SHOT ON TARGET' : 'SHOT · xG';
+      return {
+        tag,
+        cls: 'shot',
+        title: `${nameOf(P[ev.playerId])} · ${ev.kmh.toFixed(1)} km/h`,
+        sub: `${ev.outcomeKo} · ${ev.xg.toFixed(2)} xG (${fmtTime(ev.peakT)})`,
+      };
+    }
     if (ev.kind === 'sprint') return { tag: 'TOP SPRINT', cls: 'sprint', title: `${nameOf(P[ev.playerId])} · ${ev.kmh.toFixed(1)} km/h`, sub: `${ev.meters}m 질주 (${fmtTime(ev.peakT)})` };
     if (ev.kind === 'buildup') {
       const names = [...new Set(ev.players)].slice(0, 3).map(pid => nameOf(P[pid])).join(' → ');
@@ -260,7 +269,7 @@ export async function renderBriefing(id) {
     for (const ev of brf.highlights) {
       const pct = Math.max(0, Math.min(100, (ev.peakT / Math.max(1, R.duration)) * 100));
       const dot = document.createElement('i');
-      const mkCol = ev.kind === 'buildup' ? '#7dd3fc' : ev.kind === 'carry' ? '#fbbf24' : '#c8f904';
+      const mkCol = ev.kind === 'shot' ? '#ff5c8a' : ev.kind === 'buildup' ? '#7dd3fc' : ev.kind === 'carry' ? '#fbbf24' : '#c8f904';
       dot.className = 'brf-mk';
       dot.style.left = pct + '%';
       dot.style.background = mkCol;
@@ -293,16 +302,24 @@ export async function renderBriefing(id) {
     if (sel == null) {
       const topDist = [...P].sort((a, b) => b.distance - a.distance)[0];
       const topSpd = [...P].sort((a, b) => b.topSpeed - a.topSpeed)[0];
-      const topSpr = [...P].sort((a, b) => b.sprints - a.sprints)[0];
+      const topDefP = [...P].sort((a, b) => ((brf.epl?.players[b.id]?.recoveries || 0) + (brf.epl?.players[b.id]?.pressingActions || 0)) - ((brf.epl?.players[a.id]?.recoveries || 0) + (brf.epl?.players[a.id]?.pressingActions || 0)))[0];
       const duo = brf.topDuo;
+      const eplTeams = brf.epl?.teams || [];
+      const [tA, tB] = tc.teams;
+      const xgCompare = tA != null && tB != null && eplTeams[tA] && eplTeams[tB]
+        ? `<div class="pcard-duo"><b>EPL 매치 요약</b> · 기대득점 <b>${esc(T[tA].name)} ${eplTeams[tA].xg.toFixed(2)}</b> vs <b>${eplTeams[tB].xg.toFixed(2)} ${esc(T[tB].name)}</b> · 공간 지배 <b>${eplTeams[tA].pitchControlPct}% : ${eplTeams[tB].pitchControlPct}%</b></div>`
+        : '';
+      const defCount = (brf.epl?.players[topDefP.id]?.recoveries || 0) + (brf.epl?.players[topDefP.id]?.pressingActions || 0);
       box.innerHTML = `
-        <div class="tac-label">경기 부문별 1위 <small>상단에서 선수를 선택하면 개인 기록 카드와 스포트라이트가 켜집니다</small></div>
+        <div class="tac-label">경기 부문별 1위 <small>상단에서 선수를 선택하면 6대 공식 능력치 카드와 스포트라이트가 켜집니다</small></div>
         <div class="pcard-stats">
           <div class="pstat"><small>최다 활동량</small><b>${esc(nameOf(topDist))}</b><small>${Math.round(topDist.distance)} m</small></div>
           <div class="pstat"><small>최고 스피드</small><b>${esc(nameOf(topSpd))}</b><small>${(topSpd.topSpeed * 3.6).toFixed(1)} km/h</small></div>
-          <div class="pstat"><small>최다 스프린트</small><b>${esc(nameOf(topSpr))}</b><small>${topSpr.sprints}회</small></div>
+          <div class="pstat"><small>수비·압박 1위</small><b>${esc(nameOf(topDefP))}</b><small>탈취·압박 ${defCount}회</small></div>
         </div>
+        ${xgCompare}
         ${duo ? `<div class="pcard-duo"><b>최다 패스 호흡</b> · ${esc(nameOf(P[duo.playerA]))} ↔ ${esc(nameOf(P[duo.playerB]))} (${duo.count}회 연결)</div>` : ''}
+        ${brf.epl?.coachingNotes?.length ? `<div class="pcard-arch"><b>EPL TACTICAL BRIEFING</b><span>${brf.epl.coachingNotes.map(esc).join('<br>')}</span></div>` : ''}
         <div class="pcard-export-row">
           <button type="button" class="btn pcard-btn" id="bSavePoster">스쿼드 포스터 PNG</button>
           <button type="button" class="btn pcard-btn-sec" id="bSaveAllCards">개인 카드 일괄 (${P.length}장)</button>
@@ -312,7 +329,7 @@ export async function renderBriefing(id) {
           ${P.map(p => {
             const pf = brf.profiles[p.id];
             return `<button type="button" class="brf-hl" data-pick="${p.id}" style="flex-direction:row;justify-content:space-between;align-items:center">
-              <span><span class="dot" style="background:${col(p)};margin-right:6px;vertical-align:-1px"></span><b>${esc(nameOf(p))}</b> <small style="color:#8c918d">${esc(pf.position.code)}</small></span>
+              <span><span class="dot" style="background:${col(p)};margin-right:6px;vertical-align:-1px"></span><b>${esc(nameOf(p))}</b> <small style="color:#8c918d">${esc(pf.position.code)} · OVR ${pf.ratings.ovr}</small></span>
               <span style="color:#c8f904;font-weight:700;font-size:12px">${esc(pf.archetype.tag)}</span>
             </button>`;
           }).join('')}
@@ -350,9 +367,14 @@ export async function renderBriefing(id) {
       return;
     }
 
-    const p = P[sel], pf = brf.profiles[sel], rt = pf.ratings, isElite = rt.ovr >= 86;
+    const p = P[sel], pf = brf.profiles[sel], rt = pf.ratings, ep = pf.epl || {}, isElite = rt.ovr >= 86;
     const bars = [
-      ['PAC 스피드', rt.pac], ['STA 활동량', rt.sta], ['SPR 폭발력', rt.spr], ['PAS 연계', rt.pas], ['DRI 볼관여', rt.dri],
+      ['PAC 스피드', rt.pac],
+      ['SHO 슈팅·위협', rt.sho ?? rt.spr],
+      ['PAS 패스·전개', rt.pas],
+      ['DRI 드리블', rt.dri],
+      ['DEF 수비·압박', rt.def ?? rt.sta],
+      ['PHY 피지컬', rt.phy ?? rt.sta],
     ];
     const partner = pf.bestPartner ? `${nameOf(P[pf.bestPartner.partnerId])} (${pf.bestPartner.count}회 연결)` : '패스 데이터 집계 중';
     box.innerHTML = `
@@ -377,12 +399,12 @@ export async function renderBriefing(id) {
         }).join('')}
       </div>
       <div class="pcard-stats">
-        <div class="pstat"><small>뛴 거리</small><b>${Math.round(p.distance)} m</b></div>
-        <div class="pstat"><small>분당 페이스</small><b>${rt.mPerMin} m/분</b></div>
-        <div class="pstat"><small>최고 속도</small><b>${rt.kmh.toFixed(1)} km/h</b></div>
-        <div class="pstat"><small>전력질주</small><b>${p.sprints}회</b></div>
-        <div class="pstat"><small>볼 터치·소유</small><b>${p.touches}회 · ${p.possession.toFixed(0)}초</b></div>
-        <div class="pstat"><small>패스 보냄/받음</small><b>${p.passes} / ${p.received}</b></div>
+        <div class="pstat"><small>뛴 거리 · 페이스</small><b>${Math.round(p.distance)}m</b><small>${rt.mPerMin} m/분</small></div>
+        <div class="pstat"><small>최고 속도</small><b>${rt.kmh.toFixed(1)} km/h</b><small>고속 ${ep.hsrMeters || 0}m</small></div>
+        <div class="pstat"><small>슈팅 · 기대득점</small><b>${ep.shots || 0}회 · ${(ep.xg || 0).toFixed(2)}</b><small>${ep.maxShotKmh ? `최고 ${ep.maxShotKmh}km/h` : `위협 ${ep.xtTotal || 0} xT`}</small></div>
+        <div class="pstat"><small>패스 성공 · 전진</small><b>${ep.passAccPct ?? 0}%</b><small>라인돌파 ${(ep.lineBreakingPasses || 0) + (ep.progressivePasses || 0)}회</small></div>
+        <div class="pstat"><small>리커버리 · 압박</small><b>${ep.recoveries || 0}회</b><small>압박 ${ep.pressingActions || 0} · 탈취 ${ep.interceptions || 0}</small></div>
+        <div class="pstat"><small>질주 · 가감속</small><b>${p.sprints}회</b><small>가감속 ${(ep.accelerations || 0) + (ep.decelerations || 0)}회</small></div>
       </div>
       <div class="pcard-duo"><b>주요 패스 파트너</b> · ${esc(partner)} · 활동 면적 <b>${pf.coverArea} m²</b></div>
       <div>
