@@ -20,12 +20,12 @@ const labels = { video: 'synthetic.mp4', labels: [
   { t: 0.2, state: 'ball', x: 7.1 / 20, y: 0.5 }, { t: 0.5, state: 'ball', x: 15 / 20, y: 0.5 },
   { t: 0.8, state: 'ball', x: 0.6, y: 0.5 }, { t: 0.9, state: 'hidden' }, { t: 0.3, state: 'skip' },
 ] };
-function run(doc, env = {}) {
+function run(doc, env = {}, extraArgs = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eval-ball-'));
   try {
     const rp = path.join(dir, 'result.json'), lp = path.join(dir, 'labels.json');
     fs.writeFileSync(rp, JSON.stringify(doc)); fs.writeFileSync(lp, JSON.stringify(labels));
-    return spawnSync(process.execPath, [TOOL, rp, lp], { encoding: 'utf8', env: { ...process.env, ...env } });
+    return spawnSync(process.execPath, [TOOL, rp, lp, ...extraArgs], { encoding: 'utf8', env: { ...process.env, ...env } });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 const score = out => ['맞음', '틀림', '놓침'].map(k => Number(out.match(new RegExp(`${k}\\s+(\\d+)`))?.[1]));
@@ -51,4 +51,11 @@ test('예전 결과 그대로(감싸지 않은 결과)와 앱 백업 파일도 �
   assert.deepEqual(score(b.stdout), [1, 1, 1]);
   const many = run(backup, { SESSION: '' });
   assert.equal(many.status, 1, '수업이 여럿이면 하나로 골라 달라고 함');
+});
+
+test('--split 옵션으로 개발·검증 구간을 나누어 채점할 수 있음', () => {
+  const r = run({ app: 'futsal-coach-analysis', version: 1, analysis: { engine: 'classical-v2' }, result }, {}, ['--split', '0.5']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /개발 \(<0.5s, 1장\): 맞음 1 \(100\.0%\)/);
+  assert.match(r.stdout, /검증 \(≥0.5s, 2장\): 맞음 0 \(0\.0%\) · 틀림 1 \(50\.0%\) · 놓침 1 \(50\.0%\)/);
 });

@@ -21,12 +21,14 @@ export function seek(video, t) {
 }
 export async function frameAt(video, t) { await seek(video, t); return grabber(video)(); }
 
-/** 영상 전체에서 30장을 골라 픽셀별 중앙값 = 사람이 지워진 빈 코트 */
-export async function buildBackground(video, onProgress) {
+/** 영상 전체에서 30장을 골라 픽셀별 중앙값 = 사람이 지워진 빈 코트. sampleOut 배열을 넘기면 자동 팀 감지용 샘플 10장도 복사해 담아 준다 */
+export async function buildBackground(video, onProgress, sampleOut = null) {
   const grab = grabber(video), n = 30, frames = [];
   for (let k = 0; k < n; k++) {
     await seek(video, (video.duration * (k + 0.5)) / n);
-    frames.push(grab().buffer);
+    const raw = grab();
+    if (Array.isArray(sampleOut) && k % 3 === 1) sampleOut.push(new Uint8ClampedArray(raw));
+    frames.push(raw.buffer);
     onProgress?.((k + 1) / (n + 2));
   }
   const wk = newWorker();
@@ -37,6 +39,19 @@ export async function buildBackground(video, onProgress) {
   });
   wk.terminate();
   return bg;
+}
+
+/** 워커에서 샘플 장면들로 팀 색상·조끼 유무를 자동 감지한다 (메인 스레드 멈춤 없음) */
+export async function detectTeamsAuto(sampleFrames, bg, opts) {
+  const wk = newWorker();
+  const copies = sampleFrames.map(f => f.slice().buffer);
+  try {
+    return await new Promise((res, rej) => {
+      wk.onmessage = ({ data }) => (data.type === 'error' ? rej(new Error(data.message)) : res(data.teams || []));
+      wk.onerror = e => rej(new Error(e.message || '자동 감지 워커를 시작하지 못했어요'));
+      wk.postMessage({ type: 'autoTeams', frames: copies, bg: bg.slice().buffer, opts }, copies);
+    });
+  } finally { wk.terminate(); }
 }
 
 /** classical-v2: 배경과 같은 30장(같은 시각)으로 팀별 몸 크기를 잰다 = 로컬 분석 도구와 같은 vision.bodySizes (붙은 덩어리 나누기 기준).
@@ -60,7 +75,7 @@ export async function measureBodies(video, cfg, bg, signal) {
 
 /** 워커의 'det' 메시지 → analyzeFrames에 넣을 한 장면 (도구의 검출 줄과 같은 값: 공 줄은 v2면 [x, y, 혼자, 넓이px], 나누기 후보·색 없는 덩어리는 있을 때만).
  * runAnalysis가 쓰고, 시험(tests/web-tool-ball.test.mjs)도 이 함수로 웹 경로 = 도구를 본다 */
-export const detFromWorker = m => ({ t: m.t, players: m.players, ball: m.ball, ...(m.split ? { split: m.split } : {}), ...(m.uncol ? { uncol: m.uncol, kidFg: m.kidFg } : {}) });
+export const detFromWorker = m => ({ t: m.t, players: m.players, ball: m.ball, ...(m.split ? { split: m.split } : {}), ...(m.uncol ? { uncol: m.uncol, kidFg: m.kidFg } : {}), ...(m.reid ? { reid: m.reid } : {}) });
 
 /** 영상을 빠르게 재생하며 0.1초마다 한 장씩 워커에 보낸다. 결과 = analyzeFrames 출력 (기본 분석 방식) */
 export async function runAnalysis(video, cfg, bg, { onProgress, signal } = {}) {

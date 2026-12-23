@@ -26,7 +26,7 @@ const still = (x, y) => () => [x, y];
 
 test('기본값은 classical-v2이고 결과가 같다 · 모르는 방식·코트 없는 v2는 거부', () => {
   assert.equal(DEFAULT_ENGINE, 'classical-v2');
-  assert.deepEqual([...ENGINES], ['classical-v1', 'classical-v2']);
+  assert.deepEqual([...ENGINES], ['classical-v1', 'classical-v2', 'classical-v3']);
   const fr = frames(60, [[i => [5 + 0.2 * i, 5], still(20, 10)], [still(30, 15)]], i => [[], i % 7 === 0 ? [[31, 14]] : []]);
   assert.deepEqual(analyzeFrames(fr, cfg), analyzeFrames(fr, cfg, { engine: 'classical-v2' }));
   assert.throws(() => analyzeFrames(fr, cfg, { engine: 'classical-v9' }), /모르는 분석 방식/);

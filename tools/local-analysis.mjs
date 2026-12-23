@@ -11,17 +11,15 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setup, analyzeFrames, DT, ENGINES, DEFAULT_ENGINE } from '../js/pipeline.js';
-import { medianBackground, detect, bodySizes } from '../js/vision.js';
+import { medianBackground, alignedMedianBackground, detect, bodySizes } from '../js/vision.js';
 import { validateAnalysisConfig, parseAnalysisJob, parseAnalysisFile, RESULT_APP, FILE_VERSION } from '../js/analysis-file.js';
 
 export const TOOL_VERSION = 1;
-// 검출 기록 버전 (classical-v2): 2 = 붙은 덩어리 나누기 후보(split) 추가, 3 = 색 없는 움직임 덩어리(uncol)·아이 한 명 몸덩어리 넓이(kidFg) 추가
-// (조끼 색을 잠깐 놓친 아이 잇기), 4 = 장면 시각 맞추기(장면 i가 브라우저가 i/10초에 보여 주는 장면보다 한 장쯤 뒤이던 것을 바로잡음 → frameFilter)
-// + 공 후보 줄 넷째 칸에 흰 점 넓이 px(공 크기 비용, track.ballSize·trackBall). 버전이 다른 v2 중간 저장은 섞지 않고 안내 후 거절.
-// v1 검출은 예전 그대로(1, 공 줄 3칸)라 예전 v1 중간 저장도 이어 할 수 있다
+// 검출 기록 버전: v1=1, v2=4(붙은 덩어리 나누기·색 없는 덩어리·장면 시각 맞추기·공 후보 넓이), v3=6(드론 흔들림 정합·흰 라인 위 공 복원·운동화 공 분리·선수 외형 Re-ID)
 export const DETECT_VERSION = 4;
-const detectVersionOf = engine => (engine === 'classical-v1' ? 1 : DETECT_VERSION);
-const DETECT_BEFORE = { 1: '붙은 덩어리 나누기를 넣기 전', 2: '조끼 색을 잠깐 놓친 아이 잇기를 넣기 전', 3: '장면 시각 맞추기를 넣기 전' }; // 예전 v2 검출 기록 버전마다 빠진 것 (거절 안내용)
+export const DETECT_VERSION_V3 = 6;
+const detectVersionOf = engine => (engine === 'classical-v1' ? 1 : engine === 'classical-v3' ? DETECT_VERSION_V3 : DETECT_VERSION);
+const DETECT_BEFORE = { 1: '붙은 덩어리 나누기를 넣기 전', 2: '조끼 색을 잠깐 놓친 아이 잇기를 넣기 전', 3: '장면 시각 맞추기를 넣기 전', 5: '선수 외형 재식별(Re-ID)을 넣기 전' }; // 예전 검출 기록 버전마다 빠진 것 (거절 안내용)
 export const FPS = Math.round(1 / DT); // 10 (결과 격자와 같음)
 /** 검출용 디코딩 필터 (처음부터 순서대로 읽어 출력 i번째 = 장면 i, 시각 i/10초).
  * classical-v2: 장면 i = 브라우저가 currentTime i/10초에 보여 주는 장면 = pts ≤ i/10초인 마지막 장면 (첫 장면보다 이르면 첫 장면).
@@ -142,8 +140,8 @@ export function decodeFrames({ ffmpeg, args, W, H, onFrame, signal }) {
   });
 }
 
-/** 영상 전체에서 고르게 n장(최대 30) → 픽셀별 중앙값. measure(frames, bg)가 있으면 같은 장면들로 잰 값을 extra로 (classical-v2 몸 크기) */
-export async function buildBackground({ ffmpeg, video, duration, W, H, n = BG_FRAMES, signal, onProgress, measure }) {
+/** 영상 전체에서 고르게 n장(최대 30) → 픽셀별 중앙값. corners가 주어지면(classical-v3) 흔들림 정합 후 중앙값을 계산한다 */
+export async function buildBackground({ ffmpeg, video, duration, W, H, n = BG_FRAMES, signal, onProgress, measure, corners }) {
   const frames = [];
   for (let k = 0; k < n; k++) {
     if (signal?.aborted) throw abortError();
@@ -153,7 +151,7 @@ export async function buildBackground({ ffmpeg, video, duration, W, H, n = BG_FR
     onProgress?.(k + 1, n);
   }
   if (!frames.length) throw new ToolError('영상에서 장면을 읽지 못했어요 (빈 코트 만들기). 영상 파일이 맞는지 확인해 주세요.', 1);
-  const bg = medianBackground(frames);
+  const bg = corners ? alignedMedianBackground(frames, W, H, corners) : medianBackground(frames);
   return { bg, count: frames.length, extra: measure ? measure(frames, bg) : undefined };
 }
 
@@ -193,9 +191,13 @@ const splitOk = (s, players) => s === undefined || (Array.isArray(s) && s.length
 const bodyOk = (u, kf, nTeams) => (u === undefined && kf === undefined) || (Array.isArray(u) && u.every(r => row(r, 3) && r[2] > 0)
   && Array.isArray(kf) && kf.length === nTeams && kf.every(l => Array.isArray(l) && l.every(v => finite(v) && v > 0)));
 const ballOk = (r, v2) => (v2 ? row(r, 4) && r[3] > 0 : row(r, 3)) && (r[2] === 0 || r[2] === 1); // v2 공 줄은 4칸(넓이 > 0), v1은 3칸
+const embOk = e => e === null || (Array.isArray(e) && e.length >= 8 && e.every(finite));
+const reidOk = (r, players) => r === undefined || (!!r && typeof r === 'object' && Array.isArray(r.p) && r.p.length === players.length
+  && r.p.every((l, t) => Array.isArray(l) && l.length === players[t].length && l.every(embOk))
+  && (r.s === undefined || (Array.isArray(r.s) && r.s.every(e => Array.isArray(e) && e.length === 3 && Number.isInteger(e[0]) && Number.isInteger(e[1]) && Array.isArray(e[2]) && e[2].every(embOk)))));
 export const detectionOk = (d, k, nTeams, engine = 'classical-v1') => !!d && typeof d === 'object' && d.i === k && d.t === k / FPS
   && Array.isArray(d.players) && d.players.length === nTeams && d.players.every(l => Array.isArray(l) && l.every(r => row(r, 2)))
-  && Array.isArray(d.ball) && d.ball.every(r => ballOk(r, engine !== 'classical-v1')) && splitOk(d.split, d.players) && bodyOk(d.uncol, d.kidFg, nTeams);
+  && Array.isArray(d.ball) && d.ball.every(r => ballOk(r, engine !== 'classical-v1')) && splitOk(d.split, d.players) && bodyOk(d.uncol, d.kidFg, nTeams) && reidOk(d.reid, d.players);
 
 /** 검출 기록(JSONL)을 읽는다. 쓰다 만 마지막 줄(줄바꿈 없음 또는 깨진 마지막 줄)은 버리고 파일도 거기까지 자른다.
  * 중간 줄이 깨졌거나 값이 이상하면(번호·시각·팀 수·좌표 칸 수·유한한 숫자, v2 공 줄은 넓이까지) 이어 하지 않고 오류 */
@@ -416,14 +418,16 @@ export async function main(argv, { env = process.env, out = process.stdout, err 
     // ----- 1. 빈 코트(배경) -----
     if (!bg) {
       saveState({ stage: 'background', background: null, detected: dets.length });
-      // v2: 같은 30장으로 팀별 몸 크기도 잰다 (브라우저 분석과 같은 방법: vision.bodySizes)
-      const measure = engine === 'classical-v1' ? undefined : (frames, b0) => bodySizes(frames, setup(config, b0).det);
-      const r = await buildBackground({ ffmpeg: b.ffmpeg, video, duration: info.duration, W, H, signal: ac.signal, measure, onProgress: (k, n) => prog.line(`빈 코트 만드는 중 ${k}/${n}장`) });
+      // v2·v3: 같은 30장으로 팀별 몸 크기도 잰다 (브라우저 분석과 같은 방법: vision.bodySizes)
+      const measure = engine === 'classical-v1' ? undefined : (frames, b0) => bodySizes(frames, setup(config, b0, { engine }).det);
+      const r = await buildBackground({ ffmpeg: b.ffmpeg, video, duration: info.duration, W, H, signal: ac.signal, measure,
+        corners: engine === 'classical-v3' ? config.corners : undefined,
+        onProgress: (k, n) => prog.line(`빈 코트 만드는 중 ${k}/${n}장`) });
       bg = r.bg; bgCount = r.count; bodyPx = r.extra ?? null;
       prog.end(`빈 코트: ${bgCount}장으로 만들었어요${bodyPx ? ` (팀별 몸 크기 ${bodyPx.join('/')}px)` : ''}`);
       if (work) { const buf = Buffer.from(bg.buffer, bg.byteOffset, bg.length); writeAtomic(path.join(work, BG), buf); saveState({ stage: 'detect', background: { frames: bgCount, sha256: sha256(buf) }, ...(bodyPx ? { bodyPx } : {}) }); }
     }
-    const s = setup(config, bg);
+    const s = setup(config, bg, { engine });
     if (bodyPx) s.det.bodyPx = bodyPx; // v2: 붙은 덩어리 나누기 후보·색 없는 덩어리·아이 한 명 몸 넓이도 검출 (검출 버전 3)
 
     // ----- 2. 장면마다 검출 (처음부터 순서대로 디코딩, 검출한 장면은 건너뜀) -----
@@ -441,7 +445,7 @@ export async function main(argv, { env = process.env, out = process.stdout, err 
       decoded = await decodeFrames({ ffmpeg: b.ffmpeg, W, H, signal: ac.signal, args: ['-i', video, '-map', '0:v:0', '-vf', frameFilter(engine, W, H)], onFrame: (f, i) => { // 이어 할 때도 같은 필터 → 같은 장면 대응
         if (i < skip) { if (i % 50 === 0) prog.line(`앞 장면 건너뛰는 중 ${i + 1}/${skip}장`); return; }
         const d = s.toMeters(detect(f, s.det));
-        const line = JSON.stringify({ i, t: i / FPS, players: d.players, ball: d.ball, ...(d.split ? { split: d.split } : {}), ...(d.uncol ? { uncol: d.uncol, kidFg: d.kidFg } : {}) }); // v2: 나누기 후보·색 없는 덩어리
+        const line = JSON.stringify({ i, t: i / FPS, players: d.players, ball: d.ball, ...(d.split ? { split: d.split } : {}), ...(d.uncol ? { uncol: d.uncol, kidFg: d.kidFg } : {}), ...(d.reid ? { reid: d.reid } : {}) }); // v2·v3: 나누기 후보·색 없는 덩어리·외형 특징
         const back = JSON.parse(line); // 이어 하기와 똑같은 입력이 되게 저장한 글자에서 다시 읽은 값을 쓴다
         if (!detectionOk(back, i, config.teams.length, engine)) throw new ToolError(`${i + 1}번째 장면 검출 값이 숫자가 아니에요 (코트 모서리 설정 문제일 수 있어요). 작업 설정을 다시 만들어 주세요.`, 1);
         dets.push(back);

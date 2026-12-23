@@ -18,6 +18,7 @@ export async function renderTactics(id) {
   const num = p => (tc.gk[p.team] === p.id ? 'GK' : p.label.split(' ').pop());
   const col = t => T[t].color;
   $('#tBack').href = '#s-' + id;
+  if ($('#tToBrief')) $('#tToBrief').href = '#b-' + id;
   $('#tTeams').innerHTML = [A, B].filter(t => t != null).map(t => `<span class="dot" style="background:${col(t)}"></span>${esc(T[t].name)}`).join(' <i>vs</i> ');
   $('#tSub').textContent = `${org.groupLabel(s.groupId)} · ${s.date}`;
   $('#tMapSize').textContent = `${L} × ${W} m`;

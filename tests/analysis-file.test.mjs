@@ -136,8 +136,12 @@ test('RESULT: 실제 파이프라인 결과를 그대로 읽고(JSON 글자도),
   const f = deepFreeze(resultFile()), out = parseAnalysisFile(f);
   assert.deepEqual(out, json(f), 'analysis의 다른 칸까지 그대로');
   assert.deepEqual(parseAnalysisFile(JSON.stringify(f)), out);
-  const v2 = resultFile(); v2.analysis.engine = 'classical-v2'; // 같은 결과 형식의 v2 분석 방식도 받음
+  const v2 = resultFile(); v2.analysis.engine = 'classical-v2'; // 같은 결과 형식의 v2·v3·colab-v1 분석 방식도 받음
   assert.equal(parseAnalysisFile(deepFreeze(v2)).analysis.engine, 'classical-v2');
+  for (const eng of ['classical-v3', 'colab-v1']) {
+    const fn = resultFile(); fn.analysis.engine = eng;
+    assert.equal(parseAnalysisFile(deepFreeze(fn)).analysis.engine, eng);
+  }
   const R = out.result;
   assert.ok(Array.isArray(findReviewSegments(R)));
   const [a, b] = R.players.filter(p => p.team === 0);
@@ -250,7 +254,7 @@ test('RESULT: JSON이 아닌 값(NaN·undefined·빈 칸)과 틀린 숫자·참�
     ['app', f => { f.app = JOB_APP; }], ['app', f => { f.app = 'futsal-coach'; }], ['version', f => { f.version = 1.1; }],
     ['session.date', f => { f.session.date = '2026-11-31'; }], ['session.groupId', f => { f.session.groupId = ''; }],
     ['result', f => { f.result = null; }], ['analysis', f => { delete f.analysis; }],
-    ['analysis.engine', f => { f.analysis.engine = 'classical-v3'; }], ['analysis.engine', f => { delete f.analysis.engine; }],
+    ['analysis.engine', f => { f.analysis.engine = 'unknown-v99'; }], ['analysis.engine', f => { delete f.analysis.engine; }],
     ['analysis', f => { f.analysis.elapsedMs = NaN; }], ['analysis', f => { f.analysis.when = new Date(0); }],
   ];
   for (const [at, mut] of head) {
@@ -284,4 +288,22 @@ test('불변·복사: 입력을 바꾸지 않고, 돌려준 값은 입력과 배
   const p = parseAnalysisFile(JSON.stringify(resultFile()).replace('"engine":', '"__proto__":{"polluted":1},"engine":'));
   assert.equal(Object.getPrototypeOf(p.analysis), Object.prototype);
   assert.equal(p.analysis.polluted, undefined); assert.equal({}.polluted, undefined);
+});
+
+test('설정 excludes: 강사·제외 인물 좌표 목록(선택)을 검사하고 깊은 복사본을 돌려준다', () => {
+  const withEx = { ...CFG(), excludes: [{ t: 12.4, x: 75.5, y: 605 }] };
+  const out = validateAnalysisConfig(deepFreeze(withEx));
+  assert.deepEqual(out.excludes, [{ t: 12.4, x: 75.5, y: 605 }]);
+  assert.notEqual(out.excludes, withEx.excludes);
+  const jOut = parseAnalysisJob(deepFreeze({ ...job(), config: withEx }));
+  assert.deepEqual(jOut.config.excludes, [{ t: 12.4, x: 75.5, y: 605 }]);
+  for (const [at, badEx] of [
+    ['excludes', 'none'],
+    ['excludes', Array(11).fill({ t: 1, x: 10, y: 10 })],
+    ['excludes[0].t', [{ t: -0.1, x: 10, y: 10 }]],
+    ['excludes[0].x', [{ t: 1, x: 1281, y: 10 }]],
+    ['excludes[0].y', [{ t: 1, x: 10, y: -1 }]],
+  ]) {
+    assert.throws(() => validateAnalysisConfig(deepFreeze({ ...CFG(), excludes: badEx })), err(`분석 설정이 올바르지 않아요: ${at}: `), at);
+  }
 });

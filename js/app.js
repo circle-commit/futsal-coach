@@ -53,6 +53,33 @@ async function home() {
   let left = false; onLeave(() => { left = true; });
   const [sessions, kids, org] = await Promise.all([store.listSessions(), store.listKids(), orgIndex()]);
   if (left) return false;
+
+  // 상단 아레나 실시간 KPI 집계
+  const kpiEl = $('#heroKpis');
+  if (kpiEl) {
+    let totalDist = 0, totalDur = 0, totalApps = 0, topSpd = 0, topHolder = '';
+    const kidById = Object.fromEntries(kids.map(k => [k.id, k.name]));
+    for (const s of sessions) {
+      totalDur += s.result?.duration || 0;
+      const ps = s.result?.players || [], tms = s.result?.teams || [];
+      totalApps += ps.length;
+      for (const p of ps) {
+        totalDist += p.distance || 0;
+        if ((p.topSpeed || 0) > topSpd) {
+          topSpd = p.topSpeed;
+          const kidId = s.assign?.[p.id];
+          topHolder = (kidId && kidById[kidId]) ? kidById[kidId] : (p.label || `${tms[p.team]?.name ?? '선수'} ${(p.id ?? 0) + 1}`);
+        }
+      }
+    }
+    const clubCnt = org.schools.filter(sc => sc.id !== store.UNSORTED).length || org.schools.length;
+    kpiEl.innerHTML = `
+      <div class="kpi-box"><small>분석한 경기</small><b>${sessions.length}<em>경기</em></b><span>${totalDur ? `누적 ${fmtTime(totalDur)}` : '기록 대기 중'}</span></div>
+      <div class="kpi-box"><small>등록 선수</small><b>${kids.length}<em>명</em></b><span>소속 ${clubCnt}곳 · ${org.groups.length}개 반</span></div>
+      <div class="kpi-box"><small>누적 활동 거리</small><b>${(totalDist / 1000).toFixed(1)}<em>km</em></b><span>연인원 ${totalApps}명 합산</span></div>
+      <div class="kpi-box accent"><small>최고 스피드 기록</small><b>${topSpd > 0 ? (topSpd * 3.6).toFixed(1) : '0.0'}<em>km/h</em></b><span>${topHolder ? `기록 보유 · ${esc(topHolder)}` : '첫 경기 분석 후 집계'}</span></div>`;
+  }
+
   const f = $('#filter');
   f.innerHTML = '<option value="">전체</option>' + org.schools.map(sc => `<optgroup label="${esc(sc.name)}"><option value="s:${sc.id}">${esc(sc.name)} 전체</option>` +
     org.groups.filter(g => g.schoolId === sc.id).map(g => `<option value="g:${g.id}">${esc(g.name)}</option>`).join('') + '</optgroup>').join('');
@@ -63,11 +90,13 @@ async function home() {
     const [k, id] = f.value.split(':');
     const list = sessions.filter(s => !k || (k === 'g' ? s.groupId === id : org.group[s.groupId]?.schoolId === id));
     const el = $('#sessions'); el.innerHTML = '';
-    if (!list.length) el.innerHTML = sessions.length ? '<p class="empty">이 학교·반의 수업 기록이 아직 없어요.</p>' : '<p class="empty">아직 분석한 수업이 없어요. 먼저 <a href="#orgs">학교·반</a>을 만들고 <b>새 수업 분석</b>으로 시작해 보세요.</p>';
+    if (!list.length) el.innerHTML = sessions.length ? '<p class="empty">선택한 소속의 경기 기록이 아직 없습니다.</p>' : '<p class="empty">아직 등록된 경기가 없습니다. 먼저 <a class="link" href="#orgs">학교 · 명단</a>을 만들고 <b>새 경기 분석</b> 또는 <b>분석 결과 가져오기</b>로 시작하세요.</p>';
     for (const s of list) {
       const a = document.createElement('a'); a.className = 'item'; a.href = '#s-' + s.id;
       const named = Object.values(s.assign || {}).filter(x => kids.some(y => y.id === x)).length;
-      a.innerHTML = `<div><b>${esc(s.title)}</b><br><span>${esc(org.groupLabel(s.groupId))} · ${esc(s.date)} · ${fmtTime(s.result.duration)} · 아이 ${s.result.players.length}명 (이름 연결 ${named}명)</span></div><span>›</span>`;
+      const slashes = (s.result.teams || []).map(t => `<i style="background:${esc(t.color || '#121413')}" title="${esc(t.name)}"></i>`).join('');
+      const dateTxt = String(s.date || '').replaceAll('-', '.');
+      a.innerHTML = `<div class="match-row-left">${slashes ? `<span class="team-slashes">${slashes}</span>` : ''}<span class="match-date-col">${esc(dateTxt)}</span><div><b>${esc(s.title)}</b><div class="match-meta-row"><span>${esc(org.groupLabel(s.groupId))} · ${fmtTime(s.result.duration)} · 선수 ${s.result.players.length}명${named ? ` (이름 연결 ${named}명)` : ''}</span></div></div></div><span class="match-go">브리핑 · 리포트 →</span>`;
       el.append(a);
     }
   };
@@ -190,20 +219,59 @@ async function kid(id) {
     .map(([pid]) => ({ s, p: s.result.players[+pid] }))).filter(r => r.p).sort((a, b) => a.s.date.localeCompare(b.s.date));
   $('#kName').textContent = k.name;
   $('#kGroups').innerHTML = k.groupIds.map(g => `<a class="chip" href="#g-${g}">${esc(org.groupLabel(g))}</a>`).join('');
-  $('#kMeta').textContent = rows.length ? `수업 ${rows.length}번 · 평균 ${Math.round(rows.reduce((a, r) => a + r.p.distance, 0) / rows.length)}m` : '아직 연결된 수업이 없어요. 수업 결과 화면의 이름 칸에서 이 아이를 골라 주세요.';
+  $('#kMeta').textContent = rows.length ? `통산 ${rows.length}경기 출전 · 경기당 평균 ${Math.round(rows.reduce((a, r) => a + r.p.distance, 0) / rows.length)}m 활동` : '아직 연결된 매치가 없어요. 매치 결과 화면의 선수 카드 이름 칸에서 이 선수를 지정해 주세요.';
+
+  const vals = rows.map(r => perMin(r.s, r.p));
+  const kKpis = $('#kKpis');
+  if (kKpis) {
+    if (rows.length) {
+      const totalM = rows.reduce((a, r) => a + (r.p.distance || 0), 0);
+      const pbSpd = Math.max(0, ...rows.map(r => r.p.topSpeed || 0));
+      const totalSpr = rows.reduce((a, r) => a + (r.p.sprints || 0), 0);
+      const avgPace = vals.reduce((a, v) => a + v, 0) / vals.length;
+      const bestPace = Math.max(...vals);
+      kKpis.innerHTML = `
+        <div class="kpi-box"><small>출전 경기</small><b>${rows.length}<em>경기</em></b><span>소속 반 ${k.groupIds.length}개</span></div>
+        <div class="kpi-box"><small>통산 활동 거리</small><b>${totalM >= 1000 ? (totalM / 1000).toFixed(2) : Math.round(totalM)}<em>${totalM >= 1000 ? 'km' : 'm'}</em></b><span>경기당 평균 ${Math.round(totalM / rows.length)}m</span></div>
+        <div class="kpi-box accent"><small>개인 최고 스피드</small><b>${(pbSpd * 3.6).toFixed(1)}<em>km/h</em></b><span>통산 전력질주 ${totalSpr}회</span></div>
+        <div class="kpi-box"><small>평균 분당 페이스</small><b>${Math.round(avgPace)}<em>m/분</em></b><span>최고 ${Math.round(bestPace)}m/분</span></div>`;
+    } else kKpis.innerHTML = '';
+  }
+
   const t = $('#kTable');
-  t.innerHTML = '<tr><th>날짜</th><th>반</th><th>수업</th><th>뛴 거리</th><th>분당 거리</th><th>최고 속도</th><th>전력질주</th><th>공 소유 (베타)</th><th>패스 (베타)</th></tr>' +
+  t.innerHTML = '<tr><th>날짜</th><th>소속</th><th>경기</th><th>뛴 거리</th><th>분당 거리</th><th>최고 속도</th><th>전력질주</th><th>공 소유 (베타)</th><th>패스 (베타)</th></tr>' +
     rows.map(({ s, p }) => `<tr data-href="#s-${s.id}"><td>${esc(s.date)}</td><td>${esc(org.groupLabel(s.groupId))}</td><td>${esc(s.title)}</td><td>${Math.round(p.distance)} m</td><td>${Math.round(perMin(s, p))} m</td><td>${(p.topSpeed * 3.6).toFixed(1)} km/h</td><td>${p.sprints}회</td><td>${p.possession.toFixed(0)}초</td><td>${p.passes}</td></tr>`).join('');
   t.onclick = e => { const r = e.target.closest('tr[data-href]'); if (r) location.hash = r.dataset.href; };
-  // 막대그래프: 수업 길이가 달라서 분당 거리로 비교
-  const c = $('#kChart'), w = c.clientWidth, h = 200, ctx = fit(c, w, h);
-  const vals = rows.map(r => perMin(r.s, r.p)), mx = Math.max(1, ...vals) * 1.15, bw = Math.min(60, (w - 40) / Math.max(1, vals.length) - 10);
-  ctx.font = '11px sans-serif'; ctx.fillStyle = '#66706c'; ctx.fillText('분당 뛴 거리 (m)', 0, 12);
+  // 막대그래프: 에디토리얼 라이트 시트 바 차트
+  const c = $('#kChart'), w = c.clientWidth || 640, h = 220, ctx = fit(c, w, h);
+  const bestVal = vals.length ? Math.max(...vals) : 0;
+  const mx = Math.max(1, bestVal) * 1.22, bw = Math.min(52, Math.max(18, (w - 56) / Math.max(1, vals.length) - 12));
+  ctx.strokeStyle = '#e3e1d8'; ctx.lineWidth = 1;
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const gy = Math.round(h - 28 - frac * (h - 62)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(16, gy); ctx.lineTo(w - 16, gy); ctx.stroke();
+  }
+  ctx.fillStyle = '#d6d4cb'; ctx.fillRect(16, h - 28, w - 32, 1);
+  ctx.font = '700 11.5px "Pretendard Variable", Pretendard, sans-serif'; ctx.fillStyle = '#5c605c'; ctx.textAlign = 'left';
+  ctx.fillText('분당 활동 거리 (m/분)', 16, 20);
+  if (!vals.length) {
+    ctx.textAlign = 'center'; ctx.font = '500 13px "Pretendard Variable", Pretendard, sans-serif';
+    ctx.fillText('경기 리포트 카드에서 선수 이름을 연결하면 추이 그래프가 표시됩니다.', w / 2, h / 2 + 6);
+  }
   vals.forEach((v, i) => {
-    const x = 40 + i * (bw + 10), bh = (v / mx) * (h - 50);
-    ctx.fillStyle = '#1f7a52'; ctx.fillRect(x, h - 22 - bh, bw, bh);
-    ctx.fillStyle = '#1d2321'; ctx.textAlign = 'center'; ctx.fillText(Math.round(v), x + bw / 2, h - 26 - bh);
-    ctx.fillStyle = '#66706c'; ctx.fillText(rows[i].s.date.slice(5), x + bw / 2, h - 6);
+    const x = 28 + i * (bw + 12), bh = Math.max(4, (v / mx) * (h - 66)), y = h - 28 - bh;
+    const isPB = vals.length > 1 && v === bestVal;
+    ctx.fillStyle = '#121413';
+    ctx.fillRect(x, y, bw, bh);
+    if (isPB) {
+      ctx.fillStyle = '#c8f904';
+      ctx.fillRect(x, y, bw, 5);
+    }
+    ctx.fillStyle = '#121413';
+    ctx.font = '800 14px "Barlow Condensed", sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(isPB ? `PB ${Math.round(v)}` : String(Math.round(v)), x + bw / 2, y - 6);
+    ctx.fillStyle = '#5c605c'; ctx.font = '700 12px "Barlow Condensed", sans-serif';
+    ctx.fillText(rows[i].s.date.slice(5).replace('-', '.'), x + bw / 2, h - 10);
   });
   $('#bRename').onclick = async () => { const n = await ask('새 이름', { input: k.name }); if (n) { await store.putKid({ ...k, name: n }); kid(id); } };
   $('#bKidDel').onclick = async () => {
@@ -214,12 +282,13 @@ async function kid(id) {
 
 async function route() {
   const h = location.hash || '#home';
-  const tab = h.startsWith('#g-') || h.startsWith('#k-') ? '#orgs' : h.startsWith('#s-') || h.startsWith('#t-') ? '#home' : h;
+  const tab = h.startsWith('#g-') || h.startsWith('#k-') ? '#orgs' : h.startsWith('#s-') || h.startsWith('#t-') || h.startsWith('#b-') ? '#home' : h;
   document.querySelectorAll('.top nav a').forEach(a => a.toggleAttribute('aria-current', a.getAttribute('href') === tab));
   try {
     if (h === '#new') await (await import('./new.js')).renderNew();
     else if (h.startsWith('#s-')) await (await import('./session.js')).renderSession(h.slice(3));
     else if (h.startsWith('#t-')) await (await import('./tactics-view.js')).renderTactics(h.slice(3));
+    else if (h.startsWith('#b-')) await (await import('./briefing-view.js')).renderBriefing(h.slice(3));
     else if (h === '#orgs' || h === '#kids') await orgs();
     else if (h.startsWith('#g-')) await group(h.slice(3));
     else if (h.startsWith('#k-')) await kid(h.slice(3));

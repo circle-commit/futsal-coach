@@ -15,8 +15,8 @@ export const JOB_APP = 'futsal-coach-job';
 export const RESULT_APP = 'futsal-coach-analysis';
 export const FILE_VERSION = 1;
 export const ENGINE = 'classical-v1'; // 기본 분석 방식
-export const ENGINES = Object.freeze(['classical-v1', 'classical-v2']); // 받는 분석 방식 (결과 형식은 같음)
-// classical-v1·v2 결과는 언제나 0.1초 간격(pipeline.DT). 다른 간격은 화면 계산(전술 화면 round(1/dt) 등)이 깨질 수 있어 받지 않는다. 새 간격은 새 엔진 버전에서
+export const ENGINES = Object.freeze(['classical-v1', 'classical-v2', 'classical-v3', 'colab-v1']); // 받는 분석 방식 (결과 형식은 같음)
+// 모든 엔진 결과는 웹 화면·검수 호환을 위해 0.1초 간격(pipeline.DT)으로 맞춘다 (30fps Colab 분석도 0.1초 격자로 내보냄)
 export const RESULT_DT = 0.1;
 
 const STATS = ['distance', 'topSpeed', 'sprints', 'possession', 'touches', 'passes', 'received', 'lost'];
@@ -149,7 +149,22 @@ function config(c, at) {
   const cs = corners(c.corners, sub(at, 'corners'), width, height, ct);
   const ts = list(c.teams, sub(at, 'teams'));
   if (ts.length < 1 || ts.length > 4) bad(sub(at, 'teams'), `팀은 1~4개여야 해요 (지금: ${ts.length}개)`);
-  return { width, height, corners: cs, court: ct, teams: each(ts, (t, i) => teamConfig(t, `${sub(at, 'teams')}[${i}]`)) };
+  const out = { width, height, corners: cs, court: ct, teams: each(ts, (t, i) => teamConfig(t, `${sub(at, 'teams')}[${i}]`)) };
+  if (c.excludes !== undefined) {
+    const ex = list(c.excludes, sub(at, 'excludes'));
+    if (ex.length > 10) bad(sub(at, 'excludes'), `제외할 사람은 최대 10명까지 지정할 수 있어요 (지금: ${ex.length}명)`);
+    out.excludes = each(ex, (e, i) => excludePoint(e, `${sub(at, 'excludes')}[${i}]`, width, height));
+  }
+  return out;
+}
+
+function excludePoint(e, at, w, h) {
+  obj(e, at);
+  return {
+    t: num(e.t, `${at}.t`, { min: 0 }),
+    x: num(e.x, `${at}.x`, { min: 0, max: w }),
+    y: num(e.y, `${at}.y`, { min: 0, max: h }),
+  };
 }
 
 function teamConfig(t, at) {

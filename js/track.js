@@ -127,9 +127,185 @@ function fillGaps(pos, hid, frames, C) {
 }
 const FAR = 1e9;
 
+// ---------- classical-v3 / colab 외형 재식별(Re-ID) 유틸리티 ----------
+export const REID_CFG = Object.freeze({
+  isoDist: 1.12, // 다른 모든 검출과 이 거리(m) 이상 떨어졌을 때만 오염 없는 순수 개인 외형으로 학습
+  mateNear: 1.80, // 같은 팀 예측 위치가 이 거리 안으로 가까워지면 충돌·교차 혼전으로 보고 외형 가중치 확대
+  wOpen: 0.28, // 평상시(여유 공간) 외형 비용 가중치 (m)
+  wClose: 2.45, // 같은 팀 근접 교차·분할(split) 시 외형 비용 가중치 (m)
+  wReacq: 3.25, // 가려졌다 다시 나타날 때 외형 비용 가중치 (m)
+  extHold: 3.6, // 외형이 확보된 선수는 최대 3.6초 가려짐 뒤에도 외형 일치(sim ≥ extSim)로 재획득 허용
+  extSim: 0.78,
+  minSep: 0.032, // 두 선수의 평소 비조끼 외형 거리(1 - cos)가 이 값 이상일 때만 사후 스왑 복원 작동
+  swapGain: 0.052, // (교차 유사도 합) - (유지 유사도 합) 최소 이득
+});
+
+function normVec(v) {
+  if (!v || !v.length) return null;
+  let s = 0;
+  for (let i = 0; i < v.length; i++) s += v[i] * v[i];
+  if (s < 1e-9) return null;
+  const inv = 1 / Math.sqrt(s), out = new Float32Array(v.length);
+  for (let i = 0; i < v.length; i++) out[i] = v[i] * inv;
+  return out;
+}
+
+function cosSim(a, b) {
+  if (!a || !b || a.length !== b.length) return 0;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+  return Math.max(-1, Math.min(1, s));
+}
+
+function blendVec(a, wA, b, wB) {
+  const out = new Float32Array(a.length);
+  for (let i = 0; i < a.length; i++) out[i] = a[i] * wA + b[i] * wB;
+  return normVec(out);
+}
+
+// 사후 트랙렛 스왑 검증·복원: start 기준으로 진행 방향(순방향 또는 역방향)을 따라 근접·가려짐 이벤트 전후의 고립 외형을 대조해 뒤바뀐 번호를 되돌린다
+export function resolveSameTeamSwaps(pos, hid, cleanObs, frames, idxs, C = TRACK_V2, anchor = null) {
+  const M = pos.length;
+  if (M < 2 || idxs.length < 6) return 0;
+  const K = idxs.length;
+  const pAt = (r, step) => { const i = idxs[step]; return [pos[r][2 * i], pos[r][2 * i + 1]]; };
+  const hAt = (r, step) => hid[r][idxs[step]];
+  const tAt = step => frames[idxs[step]].t;
+  const dtBetween = (s1, s2) => Math.abs(tAt(s2) - tAt(s1));
+
+  // 모든 쌍 (a, b)에 대해 근접(≤1.50m) 또는 가려짐 중 근접(≤3.0m) 구간 추출
+  const events = [];
+  for (let a = 0; a < M; a++) {
+    for (let b = a + 1; b < M; b++) {
+      let cur = null;
+      for (let s = 1; s < K - 1; s++) {
+        const [ax, ay] = pAt(a, s), [bx, by] = pAt(b, s);
+        const d = Math.hypot(ax - bx, ay - by);
+        const ha = hAt(a, s), hb = hAt(b, s);
+        const hit = d <= 1.50 || ((ha || hb) && d <= 3.0);
+        if (hit) {
+          if (cur && dtBetween(cur.e, s) <= 0.45) cur.e = s;
+          else { if (cur) events.push(cur); cur = { a, b, s, e: s }; }
+        }
+      }
+      if (cur) events.push(cur);
+    }
+  }
+  if (!events.length) return 0;
+  events.sort((x, y) => x.e - y.e || x.s - y.s || x.a - y.a || x.b - y.b);
+
+  const curAnchor = anchor ? [...anchor] : null;
+  const gatherPre = (r, beforeStep) => {
+    const tRef = tAt(beforeStep);
+    let acc = null, cnt = 0;
+    if (curAnchor?.[r]) {
+      const a0 = normVec(curAnchor[r]);
+      if (a0) {
+        acc = new Float32Array(a0.length);
+        for (let d = 0; d < a0.length; d++) acc[d] += a0[d] * 1.2;
+        cnt += 1;
+      }
+    }
+    for (let s = 0; s < beforeStep; s++) {
+      const emb = cleanObs[r][idxs[s]];
+      if (!emb) continue;
+      const w = Math.abs(tRef - tAt(s)) <= 6.0 ? 1.0 : 0.45;
+      if (!acc) acc = new Float32Array(emb.length);
+      for (let d = 0; d < emb.length; d++) acc[d] += emb[d] * w;
+      cnt++;
+    }
+    return cnt >= 2 ? normVec(acc) : null;
+  };
+
+  const gatherPost = (r, partner, afterStep) => {
+    const tRef = tAt(afterStep);
+    let acc = null, cnt = 0;
+    for (let s = afterStep; s < K; s++) {
+      if (Math.abs(tAt(s) - tRef) > 8.0) break;
+      // 제3의 같은 팀 선수나 상대와 다시 엉키기 전까지만 순수 사후 외형으로 수집
+      const [rx, ry] = pAt(r, s);
+      let tangled = false;
+      for (let o = 0; o < M; o++) {
+        if (o === r) continue;
+        const [ox, oy] = pAt(o, s);
+        const lim = o === partner ? 1.45 : 1.25;
+        if (Math.hypot(rx - ox, ry - oy) <= lim || (hAt(r, s) && hAt(o, s))) { tangled = true; break; }
+      }
+      if (tangled && cnt >= 2) break;
+      const emb = cleanObs[r][idxs[s]];
+      if (!emb) continue;
+      if (!acc) acc = new Float32Array(emb.length);
+      for (let d = 0; d < emb.length; d++) acc[d] += emb[d];
+      cnt++;
+    }
+    return cnt >= 2 ? normVec(acc) : null;
+  };
+
+  let fixed = 0;
+  for (const ev of events) {
+    const { a, b, s, e } = ev;
+    const preA = gatherPre(a, s), preB = gatherPre(b, s);
+    if (!preA || !preB) continue;
+    if (1 - cosSim(preA, preB) < REID_CFG.minSep) continue;
+
+    const postA = gatherPost(a, b, e + 1), postB = gatherPost(b, a, e + 1);
+    if (!postA || !postB) continue;
+
+    const aa = cosSim(preA, postA), bb = cosSim(preB, postB);
+    const ab = cosSim(preA, postB), ba = cosSim(preB, postA);
+    const gain = (ab + ba) - (aa + bb);
+    if (!(ab > aa && ba > bb && gain >= REID_CFG.swapGain)) continue;
+
+    // 물리적으로 순간 이동(점프)을 만들지 않는 최적 교차 프레임 piv 탐색
+    let bestPiv = -1, bestScore = Infinity;
+    for (let p = Math.max(1, s); p <= e; p++) {
+      const dt = Math.max(0.02, dtBetween(p - 1, p));
+      const maxStep = C.margin + C.vmax * dt;
+      const [ax0, ay0] = pAt(a, p - 1), [bx0, by0] = pAt(b, p - 1);
+      const [ax1, ay1] = pAt(a, p), [bx1, by1] = pAt(b, p);
+      const dAB = Math.hypot(bx1 - ax0, by1 - ay0), dBA = Math.hypot(ax1 - bx0, by1 - by0);
+      if (!hAt(a, p - 1) && !hAt(b, p) && dAB > maxStep) continue;
+      if (!hAt(b, p - 1) && !hAt(a, p) && dBA > maxStep) continue;
+      const score = Math.hypot(ax1 - bx1, ay1 - by1) + 0.25 * (dAB + dBA) - 0.2 * (hAt(a, p) + hAt(b, p));
+      if (score < bestScore) { bestScore = score; bestPiv = p; }
+    }
+    if (bestPiv < 1) continue;
+
+    for (let step = bestPiv; step < K; step++) {
+      const fi = idxs[step];
+      const tx = pos[a][2 * fi], ty = pos[a][2 * fi + 1];
+      pos[a][2 * fi] = pos[b][2 * fi]; pos[a][2 * fi + 1] = pos[b][2 * fi + 1];
+      pos[b][2 * fi] = tx; pos[b][2 * fi + 1] = ty;
+      const th = hid[a][fi]; hid[a][fi] = hid[b][fi]; hid[b][fi] = th;
+      const te = cleanObs[a][fi]; cleanObs[a][fi] = cleanObs[b][fi]; cleanObs[b][fi] = te;
+    }
+    fixed++;
+  }
+  return fixed;
+}
+
 // kid: 이 팀 아이 한 명 몸 넓이(px, 0이면 잇지 않음), used: 장면마다 이미 이은 덩어리 번호 (모든 팀이 같이 씀: 한 덩어리로 두 아이를 잇지 않게)
-function runTeamV2(frames, team, init, idxs, pos, hid, court, kid, used) {
+function runTeamV2(frames, team, init, idxs, pos, hid, court, kid, used, reidCtx = null) {
   const C = TRACK_V2, [L, W] = court;
+  const useReid = !!reidCtx;
+  const bank = useReid ? init.map((_, r) => {
+    const seed = reidCtx.seed?.[r] ? normVec(reidCtx.seed[r]) : null;
+    return seed ? { long: seed, rec: Float32Array.from(seed), n: 3 } : { long: null, rec: null, n: 0 };
+  }) : null;
+  const idVec = r => (!bank || bank[r].n < 1 ? null : blendVec(bank[r].long, 0.65, bank[r].rec, 0.35));
+  const observe = (r, emb) => {
+    const v = normVec(emb);
+    if (!v || !bank) return null;
+    const b = bank[r];
+    if (!b.n) { b.long = v; b.rec = Float32Array.from(v); b.n = 1; }
+    else {
+      const aL = b.n < 12 ? 1 / (b.n + 1) : 0.03;
+      b.long = blendVec(b.long, 1 - aL, v, aL);
+      b.rec = blendVec(b.rec, 0.85, v, 0.15);
+      b.n++;
+    }
+    return v;
+  };
   const isEdge = d => d[0] < C.edge || d[1] < C.edge || d[0] > L - C.edge || d[1] > W - C.edge;
   // br: 잇는 길 { t0: 색으로 마지막 본 시각, x·y·vx·vy·lt·seen: 이은 끝 상태(트랙과 같은 방식으로 갱신), o1: 시작 치우침, cells: [[장면, x, y, 덩어리], …] }
   const tr = init.map(([x, y]) => ({ x, y, vx: 0, vy: 0, lt: frames[idxs[0]].t, seen: true, chain: null, br: null }));
@@ -157,7 +333,8 @@ function runTeamV2(frames, team, init, idxs, pos, hid, court, kid, used) {
     const reach = (k, r, d) => Math.hypot(d[0] - k.x, d[1] - k.y) <= C.margin + C.vmax * held(r);
     // 붙은 덩어리 나누기 (TRACK_V2 splitNear·bigShare 설명): 덩어리를 이어 온 보이던 트랙이 있고, 그 트랙이 몸 큰 사람이 아닐 때만 나눈 자리를 검출로 쓴다
     const cands = f.split ? f.split.filter(s => s[0] === team) : [];
-    let det = raw;
+    const rawEmb = useReid ? (f.reid?.p?.[team] || []) : null;
+    let det = raw, detEmb = rawEmb ? raw.map((_, j) => rawEmb[j] ?? null) : null, detSplit = raw.map(() => false);
     if (cands.length && raw.length < tr.length) {
       const use = new Map(); let n = raw.length;
       for (const [, j, parts] of cands) {
@@ -165,20 +342,60 @@ function runTeamV2(frames, team, init, idxs, pos, hid, court, kid, used) {
         if (!owners.length || owners.some(isBig) || n + parts.length - 1 > tr.length) continue;
         use.set(j, parts); n += parts.length - 1;
       }
-      if (use.size) det = raw.flatMap((d, j) => use.get(j) ?? [d]);
+      if (use.size) {
+        det = raw.flatMap((d, j) => use.get(j) ?? [d]);
+        detSplit = raw.flatMap((_, j) => (use.has(j) ? use.get(j).map(() => true) : [false]));
+        if (detEmb) {
+          const sMap = new Map((f.reid?.s || []).filter(s => s[0] === team).map(s => [s[1], s[2]]));
+          detEmb = raw.flatMap((_, j) => (use.has(j) ? (sMap.get(j) ?? use.get(j).map(() => null)) : [rawEmb[j] ?? null]));
+        }
+      }
     }
     if (det.length) {
-      const cost = tr.map((k, r) => det.map(d => {
-        if (!reach(k, r, d)) return FAR; // 물리적으로 못 가는 곳
-        const c = Math.hypot(d[0] - pred[r].x, d[1] - pred[r].y);
-        if (isEdge(d) && (!k.seen || c > C.tight)) return FAR; // 가장자리는 보이던 트랙이 예측 가까이일 때만 바로
-        return c;
-      }));
+      const cost = tr.map((k, r) => {
+        const iv = useReid ? idVec(r) : null;
+        let minMate = Infinity;
+        if (useReid) {
+          for (let r2 = 0; r2 < tr.length; r2++) {
+            if (r2 !== r) minMate = Math.min(minMate, Math.hypot(pred[r].x - pred[r2].x, pred[r].y - pred[r2].y));
+          }
+        }
+        return det.map((d, j) => {
+          const emb = detEmb ? normVec(detEmb[j]) : null;
+          const sim = iv && emb ? cosSim(iv, emb) : null;
+          const canExt = useReid && !k.seen && pred[r].dt > C.holdMax && pred[r].dt <= REID_CFG.extHold && sim != null && sim >= REID_CFG.extSim;
+          const hLim = canExt ? Math.min(pred[r].dt, REID_CFG.extHold) : held(r);
+          if (Math.hypot(d[0] - k.x, d[1] - k.y) > C.margin + C.vmax * hLim) return FAR; // 물리적으로 못 가는 곳
+          let c = Math.hypot(d[0] - pred[r].x, d[1] - pred[r].y);
+          if (isEdge(d) && (!k.seen || c > C.tight)) return FAR; // 가장자리는 보이던 트랙이 예측 가까이일 때만 바로
+          if (sim != null) {
+            const w = !k.seen ? (pred[r].dt > 0.25 ? REID_CFG.wReacq : REID_CFG.wClose)
+              : (minMate < REID_CFG.mateNear || detSplit[j]) ? REID_CFG.wClose * Math.max(0.4, 1 - minMate / (REID_CFG.mateNear * 1.25))
+              : REID_CFG.wOpen;
+            c += w * Math.max(0, 1 - sim);
+          }
+          return c;
+        });
+      });
       const full = raw.length === tr.length; // 팀 전원이 따로 보임 = 나누기는 안 썼고, 붙은 아이가 있을 수 없는 장면
+      let othersAll = null;
+      if (useReid && detEmb) {
+        othersAll = f.players.flatMap((pl, tIdx) => (tIdx === team ? [] : pl));
+      }
       assign(cost).forEach((j, r) => {
         if (j >= 0 && cost[r][j] < FAR) {
           take(tr[r], det[j], f.t); tr[r].chain = null; ok.add(r); usedDet.add(j);
           if (full) { alone[r]++; if (cands.some(s => s[1] === j)) bigN[r]++; }
+          if (useReid && detEmb?.[j] && !detSplit[j] && outsideOf(det[j], court) <= 0.4) {
+            const d = det[j];
+            let nearD = Infinity;
+            for (let q = 0; q < det.length; q++) if (q !== j) nearD = Math.min(nearD, Math.hypot(d[0] - det[q][0], d[1] - det[q][1]));
+            for (const op of othersAll) nearD = Math.min(nearD, Math.hypot(d[0] - op[0], d[1] - op[1]));
+            if (nearD >= REID_CFG.isoDist) {
+              const unit = observe(r, detEmb[j]);
+              if (unit && reidCtx.cleanObs) reidCtx.cleanObs[r][i] = unit;
+            }
+          }
         }
       });
     }
@@ -248,13 +465,75 @@ function runTeamV2(frames, team, init, idxs, pos, hid, court, kid, used) {
       pos[r][2 * i] = k.x; pos[r][2 * i + 1] = k.y; hid[r][i] = ok.has(r) ? 0 : 1; k.seen = ok.has(r); // 가려지면 마지막 위치 유지
     });
   }
+    return useReid ? bank.map(b => b.long) : null;
+}
+
+/** 사용자가 '강사·제외 인물 찍기'로 표시한 사람들({ t, pos: [mx, my] })의 이동 경로를 앞뒤로 추적해, 그 사람에게 속한 검출을 제거한 새 장면 배열을 돌려준다 (classical-v3) */
+export function stripExcludedFrames(frames, excludes) {
+  if (!excludes?.length || !frames.length) return frames;
+  const out = frames.map(f => ({
+    ...f,
+    players: f.players.map(l => [...l]),
+    ...(f.split ? { split: [...f.split] } : {}),
+    ...(f.uncol ? { uncol: [...f.uncol] } : {}),
+    ...(f.reid ? { reid: { p: f.reid.p.map(l => [...l]), ...(f.reid.s ? { s: [...f.reid.s] } : {}) } } : {}),
+  }));
+  const trace = (ex, idxs) => {
+    let x = ex.pos[0], y = ex.pos[1], vx = 0, vy = 0, lt = ex.t, seen = true;
+    for (const i of idxs) {
+      const f = out[i], dt = Math.abs(f.t - lt), held = Math.min(dt, 2.5);
+      const px = x + vx * Math.min(dt, 0.5), py = y + vy * Math.min(dt, 0.5);
+      const maxR = seen && dt <= 0.25 ? 1.1 + 7 * dt : 0.9 + 3.5 * held;
+      let best = null;
+      f.players.forEach((list, t) => list.forEach((d, j) => {
+        const c = Math.hypot(d[0] - px, d[1] - py);
+        if (c <= maxR && (!best || c < best.c)) best = { kind: 'p', t, j, d, c };
+      }));
+      (f.uncol || []).forEach((u, q) => {
+        const c = Math.hypot(u[0] - px, u[1] - py);
+        if (c <= maxR * 0.85 && (!best || c + 0.15 < best.c)) best = { kind: 'u', q, d: [u[0], u[1]], c };
+      });
+      if (best) {
+        if (dt > 0 && dt <= 0.4 && seen) {
+          vx = 0.5 * ((best.d[0] - x) / dt) + 0.5 * vx;
+          vy = 0.5 * ((best.d[1] - y) / dt) + 0.5 * vy;
+        } else { vx = 0; vy = 0; }
+        x = best.d[0]; y = best.d[1]; lt = f.t; seen = true;
+        if (best.kind === 'p') {
+          f.players[best.t].splice(best.j, 1);
+          if (f.reid?.p?.[best.t]) f.reid.p[best.t].splice(best.j, 1);
+          if (f.split) {
+            f.split = f.split.filter(s => !(s[0] === best.t && s[1] === best.j))
+              .map(s => (s[0] === best.t && s[1] > best.j ? [s[0], s[1] - 1, s[2]] : s));
+            if (!f.split.length) delete f.split;
+          }
+          if (f.reid?.s) {
+            f.reid.s = f.reid.s.filter(s => !(s[0] === best.t && s[1] === best.j))
+              .map(s => (s[0] === best.t && s[1] > best.j ? [s[0], s[1] - 1, s[2]] : s));
+            if (!f.reid.s.length) delete f.reid.s;
+          }
+        } else {
+          f.uncol.splice(best.q, 1);
+        }
+      } else {
+        seen = false;
+      }
+    }
+  };
+  for (const ex of excludes) {
+    let s0 = 0, bd = Infinity;
+    out.forEach((f, i) => { const d = Math.abs(f.t - ex.t); if (d < bd) { bd = d; s0 = i; } });
+    trace({ t: out[s0].t, pos: ex.pos }, Array.from({ length: out.length - s0 }, (_, k) => s0 + k));
+    if (s0 > 0) trace({ t: out[s0].t, pos: ex.pos }, Array.from({ length: s0 }, (_, k) => s0 - 1 - k));
+  }
+  return out;
 }
 
 /** 고정 인원 추적. 인원이 다 보이는 첫 장면에서 시작해 앞뒤로 따라간다.
- * opts.engine: 'classical-v1'(기본, 마지막 위치로 매칭) 또는 'classical-v2'(등속 예측·속도 상한·가장자리 확인·나누기·색 놓친 아이 잇기, opts.court [L,W] 필요) */
+ * opts.engine: 'classical-v1'(기본), 'classical-v2', 또는 'classical-v3' */
 export function trackPlayers(frames, counts, { engine = 'classical-v1', court, names } = {}) {
-  const N = frames.length, v2 = engine === 'classical-v2';
-  if (v2 && !(Array.isArray(court) && court[0] > 0 && court[1] > 0)) throw new Error('classical-v2 추적에는 코트 크기가 필요해요');
+  const N = frames.length, v2 = engine === 'classical-v2' || engine === 'classical-v3';
+  if (v2 && !(Array.isArray(court) && court[0] > 0 && court[1] > 0)) throw new Error(`${engine} 추적에는 코트 크기가 필요해요`);
   if (!v2 && engine !== 'classical-v1') throw new Error(`모르는 분석 방식이에요: ${engine}`);
   const sorted = list => [...list].sort((a, b) => a[0] - b[0]);
   let starts; // 팀마다 { s: 시작 장면, init: 처음 자리 }
@@ -273,15 +552,52 @@ export function trackPlayers(frames, counts, { engine = 'classical-v1', court, n
     starts = counts.map((_, t) => ({ s: start, init: sorted(frames[start].players[t]) }));
   }
   // v2: 팀마다 아이 한 명 몸 넓이 = 팀 검출이 하나만 든 움직임 덩어리 넓이(검출 kidFg)의 영상 전체 중앙값. 기록이 없으면(예전 검출) 0 = 잇지 않음
+  const hasReid = engine === 'classical-v3' && frames.some(f => f.reid?.p);
   const kid = v2 ? counts.map((_, t) => { const a = frames.flatMap(f => f.kidFg?.[t] ?? []).sort((x, y) => x - y); return a.length ? a[a.length >> 1] : 0; }) : null;
   const used = []; // v2 잇기: 장면마다 이미 이은 덩어리 번호 (팀 순서대로 돌므로 앞 팀이 이은 덩어리는 뒤 팀이 쓰지 않음)
-  const run = v2 ? (fr, team, init, idxs, pos, hid) => runTeamV2(fr, team, init, idxs, pos, hid, court, kid[team], used) : runTeam;
   const players = [];
   counts.forEach((c, team) => {
     const { s: start, init } = starts[team];
     const pos = init.map(() => new Float32Array(2 * N)), hid = init.map(() => new Uint8Array(N));
-    run(frames, team, init, Array.from({ length: N - start }, (_, k) => start + k), pos, hid);
-    run(frames, team, init, Array.from({ length: start + 1 }, (_, k) => start - k), pos, hid);
+    const fwdIdxs = Array.from({ length: N - start }, (_, k) => start + k);
+    const bwdIdxs = Array.from({ length: start + 1 }, (_, k) => start - k);
+    if (!v2) {
+      runTeam(frames, team, init, fwdIdxs, pos, hid);
+      runTeam(frames, team, init, bwdIdxs, pos, hid);
+    } else if (!hasReid) {
+      runTeamV2(frames, team, init, fwdIdxs, pos, hid, court, kid[team], used, null);
+      runTeamV2(frames, team, init, bwdIdxs, pos, hid, court, kid[team], used, null);
+    } else {
+      const cleanObs = init.map(() => new Array(N).fill(null));
+      // 시작 프레임의 각 선수 초기 외형 시드 매칭
+      const f0 = frames[start], raw0 = f0.players[team], emb0 = f0.reid?.p?.[team] || [];
+      const initSeed = init.map(([ix, iy]) => {
+        const j = raw0.findIndex(d => d[0] === ix && d[1] === iy);
+        if (j < 0 || !emb0[j]) return null;
+        let nearD = Infinity;
+        f0.players.forEach((pl, tIdx) => pl.forEach((op, q) => {
+          if (tIdx === team && q === j) return;
+          nearD = Math.min(nearD, Math.hypot(ix - op[0], iy - op[1]));
+        }));
+        return nearD >= REID_CFG.isoDist ? emb0[j] : null;
+      });
+      const learned = runTeamV2(frames, team, init, fwdIdxs, pos, hid, court, kid[team], used, { seed: initSeed, cleanObs });
+      resolveSameTeamSwaps(pos, hid, cleanObs, frames, fwdIdxs, TRACK_V2, initSeed);
+      // 순방향 스왑 복원 후 정제된 대표 외형 시드로 역방향 추적 및 스왑 복원
+      const refinedSeed = init.map((_, r) => {
+        let acc = null, cnt = 0;
+        for (const fi of fwdIdxs) {
+          const e = cleanObs[r][fi];
+          if (!e) continue;
+          if (!acc) acc = new Float32Array(e.length);
+          for (let d = 0; d < e.length; d++) acc[d] += e[d];
+          if (++cnt >= 25) break;
+        }
+        return cnt >= 2 ? normVec(acc) : (learned?.[r] ?? initSeed[r]);
+      });
+      runTeamV2(frames, team, init, bwdIdxs, pos, hid, court, kid[team], used, { seed: refinedSeed, cleanObs });
+      if (bwdIdxs.length >= 6) resolveSameTeamSwaps(pos, hid, cleanObs, frames, bwdIdxs, TRACK_V2, refinedSeed);
+    }
     if (v2) init.forEach((_, r) => fillGaps(pos[r], hid[r], frames, TRACK_V2));
     init.forEach((_, r) => players.push({ team, pos: pos[r], hidden: hid[r] }));
   });
@@ -344,9 +660,12 @@ export const BALL_SIZE = Object.freeze({ w: 1.5, tol: Math.log(1.5), minLen: 5, 
  * 걸음 속도는 실제 장면 시각 차로 (웹 분석은 장면 간격이 정확히 0.1초가 아님). 시각 차는 1µs로 반올림해서 0.1초 간격(도구)이면 정확히 0.1 */
 export function ballSize(frames, court, scale, S = BALL_SIZE) {
   const [L, W] = court, inside = b => Math.max(0, -b[0], b[0] - L, -b[1], b[1] - W) <= 0;
+  const clearM = S.playerClearM ?? 0;
   let open = [], done = []; // 길: [[후보, 장면 시각], …]
   for (const f of frames) {
-    const pts = f.ball.filter(b => b[2] && b[3] > 0 && inside(b)), used = new Set(), next = [];
+    const pList = clearM > 0 && Array.isArray(f.players) ? f.players.flat() : [];
+    const pts = f.ball.filter(b => b[2] && b[3] > 0 && inside(b) && (!clearM || pList.every(p => Math.hypot(p[0] - b[0], p[1] - b[1]) > clearM)));
+    const used = new Set(), next = [];
     for (const ch of open) {
       const [last] = ch[ch.length - 1], v = ch.length > 1 ? [last[0] - ch[ch.length - 2][0][0], last[1] - ch[ch.length - 2][0][1]] : null;
       let best = -1, bd = Infinity;
@@ -367,11 +686,146 @@ export function ballSize(frames, court, scale, S = BALL_SIZE) {
     if (ch.length < S.minLen) continue;
     for (let k = 1; k < ch.length; k++) {
       const [q, t] = ch[k], [p, t0] = ch[k - 1], dt = Math.round((t - t0) * 1e6) / 1e6;
-      if (dt > 0 && Math.hypot(q[0] - p[0], q[1] - p[1]) / dt >= S.minSpeed) vals.push(q[3] / scale(q[0], q[1]));
+      if (dt > 0 && Math.hypot(q[0] - p[0], q[1] - p[1]) / dt >= S.minSpeed) {
+        const am = q[3] / scale(q[0], q[1]);
+        if (!(S.maxAreaM2 > 0) || (am >= (S.minAreaM2 ?? 0.005) && am <= S.maxAreaM2)) vals.push(am);
+      }
     }
   }
   vals.sort((a, b) => a - b);
   return vals.length >= S.minPts ? vals[Math.min(vals.length - 1, Math.floor(0.5 * vals.length))] : null;
+}
+
+export const BALL_V3 = Object.freeze({
+  ...BALL_SIZE,
+  minAreaM2: 0.006, maxAreaM2: 0.22, // 물리적 공 넓이 범위(m²): 밝은 옷을 입고 뛰는 사람(>0.30m²)이 공 크기 측정을 오염시키지 못하게 차단
+  playerClearM: 0.58, // 검은 바지로 몸과 끊어진 흰 운동화·소매(유색 선수 중심 0.58m 이내)는 자유 비행 공에서 제외
+  miss: 1.05, // 미검출 비용
+  reacqFree: 0.85, // 숨김 → 자유 비행 공(선수와 떨어진 공) 재획득 비용
+  reacqAttached: 1.8, // 숨김 → 선수 발밑 시작 비용 (자유 공으로 이어지지 않으면 miss보다 비싸 기각됨)
+  contAttached: 0.34, // 자유 공에서 이어진(seeded) 발밑 드리블 유지 비용 (<< miss)
+  maxDribbleFrames: 65, // 자유 공 없이 발밑 상태만 6.5초 넘게 이어지면 아웃플레이 후 신발 기생으로 보고 miss보다 높임
+  outReacqLim: 1.2, // 숨김 상태에서 코트 선 밖 재획득 허용 범위
+  outEmis: 0.14, // 코트 선 밖 후보의 m당 추가 비용
+  staticGrid: 0.35, // 정지 잡티(코트 밖 예비 공·고정 반사물) 격자 크기(m)
+  staticOutShare: 0.08, staticInShare: 0.24, staticMinFrames: 14,
+});
+
+/** classical-v3 공 추적:
+ * ① 정지한 흰 물체(코트 밖 예비 공·고정 반사점) 제거
+ * ② 유색 선수(f.players) 반경 0.58m 안의 흰 점은 검은 바지로 몸과 떨어져 보여도(iso=1) '선수 근접'으로 분류 (f.uncol은 공 자신이 포함되므로 제외!)
+ * ③ 자유 비행 공에서 이어진(seeded=true) 발밑 드리블만 낮은 비용으로 유지하고, 숨김(MISS) 뒤 자유 공 없이 신발에만 붙는 경로(seeded=false)는 차단 */
+export function trackBallV3(frames, { court, size = null, S = BALL_V3 } = {}) {
+  const N = frames.length;
+  if (!N) return new Float32Array(0);
+  const cellKey = (x, y) => `${Math.floor(x / S.staticGrid)}:${Math.floor(y / S.staticGrid)}`;
+  const freq = new Map();
+  for (const f of frames) {
+    const seenCell = new Set();
+    for (const b of f.ball) {
+      const k = cellKey(b[0], b[1]);
+      if (!seenCell.has(k)) { seenCell.add(k); freq.set(k, (freq.get(k) || 0) + 1); }
+    }
+  }
+  const isStatic = b => {
+    const out = court ? outsideOf(b, court) : 0;
+    const lim = Math.max(S.staticMinFrames, Math.ceil((out > 0.15 ? S.staticOutShare : S.staticInShare) * N));
+    let cnt = 0;
+    const gx = Math.floor(b[0] / S.staticGrid), gy = Math.floor(b[1] / S.staticGrid);
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) cnt = Math.max(cnt, freq.get(`${gx + dx}:${gy + dy}`) || 0);
+    return N >= 40 && cnt >= lim;
+  };
+  const sizeCost = c => {
+    if (!size || !(c[3] > 0)) return 0;
+    const am = c[3] / size.scale(c[0], c[1]);
+    if (am > S.maxAreaM2 * 1.4) return 4.0;
+    return Math.max(-0.45, S.w * (Math.abs(Math.log(c[3] / (size.am * size.scale(c[0], c[1])))) - S.tol));
+  };
+
+  let prev = [{ cost: 0, back: -1, pos: null, vx: 0, vy: 0, hasV: false, seeded: false, attRun: 0 }];
+  const hist = [];
+  for (let i = 0; i < N; i++) {
+    const f = frames[i], dt = Math.max(0.02, i ? f.t - frames[i - 1].t : 0.1);
+    const pPts = Array.isArray(f.players) ? f.players.flat() : [];
+    const nearColoredPlayer = b => pPts.some(p => Math.hypot(p[0] - b[0], p[1] - b[1]) <= S.playerClearM);
+    const cands = f.ball.filter(b => !isStatic(b));
+    const cur = [{ cost: Infinity, back: 0, pos: null, vx: 0, vy: 0, hasV: false, seeded: false, attRun: 0 },
+      ...cands.map(p => ({ cost: Infinity, back: 0, pos: p, vx: 0, vy: 0, hasV: false, seeded: false, attRun: 0, free: !!p[2] && !nearColoredPlayer(p) }))];
+    cur.forEach((c, j) => {
+      if (!j) {
+        prev.forEach((p, k) => {
+          const cost = p.cost + S.miss;
+          if (cost < c.cost) { c.cost = cost; c.back = k; }
+        });
+        return;
+      }
+      const out = court ? outsideOf(c.pos, court) : 0;
+      const sz = sizeCost(c.pos);
+      const free = c.free;
+      prev.forEach((p, k) => {
+        if (!p.pos) {
+          if (out > S.outReacqLim) return;
+          const tr = free ? S.reacqFree : S.reacqAttached;
+          const e = free ? sz + S.outEmis * out : S.miss + 0.08 + Math.max(0, sz);
+          const tot = p.cost + tr + e;
+          if (tot < c.cost) { c.cost = tot; c.back = k; c.vx = 0; c.vy = 0; c.hasV = false; c.seeded = free; c.attRun = free ? 0 : 1; }
+          return;
+        }
+        const d = Math.hypot(c.pos[0] - p.pos[0], c.pos[1] - p.pos[1]);
+        if (d > 0.65 + 22 * dt) return;
+        const nearPrev = d <= 1.15 + 8 * dt;
+        const seeded = free || (p.seeded && nearPrev);
+        const attRun = free ? 0 : p.attRun + 1;
+        let e;
+        if (free) {
+          e = sz + S.outEmis * out;
+        } else if (seeded && attRun <= S.maxDribbleFrames) {
+          e = S.contAttached + 0.5 * sz + S.outEmis * out;
+        } else {
+          // 자유 공으로 검증되지 않은 신발/소매 경로이거나 너무 오래 자유 공이 안 나온 경우: MISS보다 비싸게 두어 신발 기생 차단
+          e = S.miss + 0.06 + Math.max(0, sz);
+        }
+        let tr;
+        if (p.hasV) {
+          const px = p.pos[0] + p.vx * dt, py = p.pos[1] + p.vy * dt;
+          const predErr = Math.hypot(c.pos[0] - px, c.pos[1] - py);
+          tr = 0.14 * d + 0.16 * predErr;
+        } else {
+          tr = 0.26 * d;
+        }
+        const tot = p.cost + tr + e;
+        if (tot < c.cost) {
+          c.cost = tot; c.back = k;
+          c.vx = (c.pos[0] - p.pos[0]) / dt; c.vy = (c.pos[1] - p.pos[1]) / dt;
+          c.hasV = true; c.seeded = seeded; c.attRun = attRun;
+        }
+      });
+    });
+    hist.push(cur); prev = cur;
+  }
+  const out = new Float32Array(N * 2).fill(NaN);
+  let k = prev.reduce((b, c, j) => (c.cost < prev[b].cost ? j : b), 0);
+  for (let i = N - 1; i >= 0; i--) {
+    const c = hist[i][k];
+    if (c.pos) { out[2 * i] = c.pos[0]; out[2 * i + 1] = c.pos[1]; }
+    k = c.back;
+  }
+  let last = -1;
+  for (let i = 0; i < N; i++) {
+    if (Number.isNaN(out[2 * i])) continue;
+    const dtGap = last >= 0 ? frames[i].t - frames[last].t : 0;
+    if (last >= 0 && i - last > 1 && dtGap > 0 && dtGap <= 1.0) {
+      const dist = Math.hypot(out[2 * i] - out[2 * last], out[2 * i + 1] - out[2 * last + 1]);
+      if (dist / dtGap <= 18) {
+        for (let j = last + 1; j < i; j++) {
+          const a = (frames[j].t - frames[last].t) / dtGap;
+          for (const d of [0, 1]) out[2 * j + d] = out[2 * last + d] + (out[2 * i + d] - out[2 * last + d]) * a;
+        }
+      }
+    }
+    last = i;
+  }
+  return out;
 }
 
 /** 공 추적: 장면마다 공 후보 중 하나 또는 "안 보임"을 고르되, 영상 전체에서 비용이 가장 낮은 경로를 고른다(비터비).

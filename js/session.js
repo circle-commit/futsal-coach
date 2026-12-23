@@ -33,8 +33,9 @@ export async function renderSession(id, opts = {}) {
   let sel = opts.sel ?? null, busy = false; const show = { trail: true, ball: true, heat: false };
 
   $('#sTitle').textContent = s.title;
+  $('#toBriefing').href = '#b-' + id;
   $('#toTactics').href = '#t-' + id;
-  $('#sMeta').textContent = `${org.groupLabel(s.groupId)} · ${s.date} · ${fmtTime(R.duration)} · 아이 ${P.length}명`;
+  $('#sMeta').textContent = `${org.groupLabel(s.groupId)} · ${s.date} · ${fmtTime(R.duration)} · 선수 ${P.length}명 · 코트 ${L}×${W}m`;
   $('#bDelete').onclick = async () => {
     if (busy || left) return;
     if (!(await ask(`'${s.title}' 기록을 지울까요? 되돌릴 수 없어요.`, { ok: '지우기' })) || busy || left) return;
@@ -46,7 +47,7 @@ export async function renderSession(id, opts = {}) {
     // 지운 수업(#s-id·#t-id)이면 홈으로. 다른 주소는 지킨다: 이미 그려진 목록 화면(left)만 다시 그려 지운 기록을 빼고,
     // 아직 안 그려졌으면 곧 라우터가 새로 그린다. 새 분석 같은 작업 중 화면은 건드리지 않음
     const h = location.hash || '#home';
-    if (h === '#s-' + id || h === '#t-' + id) location.hash = '#home';
+    if (h === '#s-' + id || h === '#t-' + id || h === '#b-' + id) location.hash = '#home';
     else if (left && (h === '#home' || h === '#orgs' || h === '#kids' || h.startsWith('#g-') || h.startsWith('#k-'))) dispatchEvent(new HashChangeEvent('hashchange'));
   };
   // ---------- 이 수업만 파일로 보관: 기존 백업(v2) 형식이라 홈의 '백업 불러오기'로 다시 열린다 (IndexedDB 자동 저장은 그대로) ----------
@@ -78,9 +79,9 @@ export async function renderSession(id, opts = {}) {
       if (!left) { busy = false; sync(); }
     }
   };
-  // v2는 0.3초 이하로 잠깐 안 보인 틈을 앞뒤로 이어서 셈. 분석 방식을 모르면(예전 기록) 예전 문구
-  const gapNote = s.analysis?.engine === 'classical-v2' ? ' (0.3초 이하로 잠깐 안 보인 틈은 앞뒤를 이어서 뺀 값)' : '';
-  $('#assumeNote').textContent = `거리·속도는 코트 ${L}×${W}m 기준 추정치예요. 아이가 가려져 위치를 놓친 시간 ${(R.hiddenRate * 100).toFixed(1)}%${gapNote} · 같은 팀 아이끼리 겹쳤다 떨어지면 번호가 바뀔 수 있어요.`;
+  // v2/v3/colab은 0.3초 이하로 잠깐 안 보인 틈을 앞뒤로 이어서 셈. 분석 방식을 모르면(예전 기록) 예전 문구
+  const gapNote = ['classical-v2', 'classical-v3', 'colab-v1'].includes(s.analysis?.engine) ? ' (0.3초 이하로 잠깐 가려진 틈은 앞뒤 궤적을 보간한 값)' : '';
+  $('#assumeNote').textContent = `거리·스피드는 코트 ${L}×${W}m 규격 기준 추정치입니다. 선수가 가려져 위치를 놓친 비율 ${(R.hiddenRate * 100).toFixed(1)}%${gapNote} · 몸싸움으로 같은 팀 선수가 겹쳤다 떨어지면 아래 검수 도구에서 번호를 교정할 수 있습니다.`;
 
   // ---------- 시계: 영상이 있으면 영상 시간, 없으면 보드 자체 재생 ----------
   const v = $('#sv');
@@ -115,16 +116,21 @@ export async function renderSession(id, opts = {}) {
     const at = (x, y) => { const [px, py] = applyH(Hp, x, y); return [ox + px * k, oy + py * k]; };
     for (const p of P) {
       if (sel != null && sel !== p.id) continue;
-      const [x, y] = at(p.path[2 * i], p.path[2 * i + 1]), r = Math.max(8, 0.6 * dw / L);
-      ctx.strokeStyle = sel === p.id ? '#fff' : '#ffd400'; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke();
-      ctx.font = 'bold 12px sans-serif'; ctx.fillStyle = '#fff'; ctx.shadowColor = '#000'; ctx.shadowBlur = 3;
-      ctx.fillText(sel === p.id ? label(p) : num(p), x + r * 0.8, y - r * 0.8); ctx.shadowBlur = 0;
+      const [x, y] = at(p.path[2 * i], p.path[2 * i + 1]), r = Math.max(8, 0.62 * dw / L);
+      const tc = color(p), focused = sel === p.id;
+      ctx.beginPath();
+      ctx.ellipse(x, y + r * 0.22, r * 1.12, r * 0.72, 0, 0, Math.PI * 2);
+      ctx.fillStyle = tc + '38'; ctx.fill();
+      ctx.strokeStyle = focused ? '#ffffff' : tc; ctx.lineWidth = focused ? 2.6 : 2;
+      ctx.stroke();
+      ctx.font = '800 13px "Barlow Condensed", sans-serif'; ctx.fillStyle = '#fff'; ctx.shadowColor = 'rgba(0,0,0,0.88)'; ctx.shadowBlur = 3;
+      ctx.fillText(focused ? label(p) : num(p), x + r * 0.85, y - r * 0.75); ctx.shadowBlur = 0;
     }
     const bx = R.ball[2 * i];
     if (show.ball && bx != null) {
       const [x, y] = at(bx, R.ball[2 * i + 1]);
-      ctx.strokeStyle = '#3dff7a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 7, 0, 7); ctx.stroke();
+      ctx.strokeStyle = '#c8f904'; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y, 2.5, 0, Math.PI * 2); ctx.fill();
     }
   }
 
@@ -135,22 +141,27 @@ export async function renderSession(id, opts = {}) {
     const w = board.clientWidth, ctx = fit(board, w, courtHeight(w, L, W)), { X, s: sc, pad } = drawCourt(ctx, w, L, W);
     if (show.heat) ctx.drawImage(heatOf(sel ?? 'all'), pad, pad, L * sc, W * sc);
     for (const p of P) {
-      const dim = sel != null && sel !== p.id;
+      const dim = sel != null && sel !== p.id, focused = sel === p.id;
       if (show.trail) {
-        ctx.beginPath(); ctx.strokeStyle = color(p); ctx.globalAlpha = dim ? 0.15 : 0.6; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.strokeStyle = color(p); ctx.globalAlpha = dim ? 0.14 : 0.72; ctx.lineWidth = focused ? 3 : 2.2;
         for (let k = Math.max(0, i - 30); k <= i; k++) { const x = X(p.path[2 * k]), y = X(p.path[2 * k + 1]); k === Math.max(0, i - 30) ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
         ctx.stroke();
       }
-      ctx.globalAlpha = dim ? 0.3 : 1;
+      ctx.globalAlpha = dim ? 0.28 : 1;
       const x = X(p.path[2 * i]), y = X(p.path[2 * i + 1]);
-      ctx.beginPath(); ctx.arc(x, y, sel === p.id ? 11 : 9, 0, 7); ctx.fillStyle = color(p); ctx.fill();
-      ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke();
-      ctx.fillStyle = '#fff'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(num(p), x, y + 0.5);
+      if (focused) {
+        ctx.beginPath(); ctx.arc(x, y, 15, 0, Math.PI * 2);
+        ctx.strokeStyle = '#c8f904'; ctx.lineWidth = 2.2; ctx.stroke();
+      }
+      ctx.beginPath(); ctx.arc(x, y, focused ? 10.5 : 9, 0, Math.PI * 2); ctx.fillStyle = color(p); ctx.fill();
+      ctx.lineWidth = 1.8; ctx.strokeStyle = '#fff'; ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.font = '800 12px "Barlow Condensed", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(num(p), x, y + 0.5);
       ctx.globalAlpha = 1;
     }
     const bx = R.ball[2 * i];
     if (show.ball && bx != null) {
-      ctx.beginPath(); ctx.arc(X(bx), X(R.ball[2 * i + 1]), 5, 0, 7); ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = '#111'; ctx.lineWidth = 1.5; ctx.stroke();
+      const x = X(bx), y = X(R.ball[2 * i + 1]);
+      ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = '#121413'; ctx.lineWidth = 1.6; ctx.stroke();
     }
   }
   document.querySelectorAll('#view [data-tg]').forEach(b => {
@@ -171,36 +182,56 @@ export async function renderSession(id, opts = {}) {
   }
   // 그래프 높이 기준(모든 팀·장면의 최댓값)은 그릴 때마다가 아니라 여기서 한 번만. 장면 수만큼 긴 배열이라 펼치지(...) 않는다 (긴 영상 RangeError)
   const spreadMax = spreadTeams.reduce((m, t) => spread[t].reduce((x, val) => Math.max(x, val), m), -Infinity);
-  const sp = $('#spread'), M = 30;
+  const sp = $('#spread'), M = 34, MR = 10;
   function drawSpread(i) {
-    const w = sp.clientWidth, h = 130, ctx = fit(sp, w, h);
-    if (!spreadTeams.length) { ctx.fillStyle = '#66706c'; ctx.font = '12px sans-serif'; ctx.fillText('팀마다 2명 이상일 때 보여요', 8, 20); return; }
-    const mx = spreadMax * 1.1, Y = val => h - 18 - (val / mx) * (h - 28);
-    ctx.font = '11px sans-serif';
-    for (const y of [0, 5, 10, 15, 20, 25].filter(y => y < mx)) { ctx.fillStyle = '#e3e6e2'; ctx.fillRect(M, Y(y), w - M, 1); ctx.fillStyle = '#66706c'; ctx.fillText(y + 'm', 0, Y(y) + 4); }
-    for (let m = 0; m * 60 <= R.duration; m++) ctx.fillText(m + '분', M + ((m * 60) / R.duration) * (w - M) - 6, h - 2);
+    const w = sp.clientWidth, h = 132, ctx = fit(sp, w, h);
+    if (!spreadTeams.length) { ctx.fillStyle = '#5c605c'; ctx.font = '12px "Pretendard Variable", Pretendard, sans-serif'; ctx.fillText('팀마다 2명 이상일 때 표시됩니다.', 12, 24); return; }
+    const mx = Math.max(1, spreadMax * 1.15), plotW = Math.max(1, w - M - MR), baseY = h - 22;
+    const Xk = k => M + (k / Math.max(1, N - 1)) * plotW;
+    const Y = val => baseY - (val / mx) * (h - 42);
+    ctx.font = '700 11.5px "Barlow Condensed", sans-serif'; ctx.textAlign = 'left';
+    for (const y of [0, 5, 10, 15, 20, 25, 30].filter(y => y < mx)) {
+      ctx.fillStyle = '#e2e0d8'; ctx.fillRect(M, Math.round(Y(y)), plotW, 1);
+      ctx.fillStyle = '#5c605c'; ctx.fillText(y + 'm', 6, Y(y) + 4);
+    }
+    for (let m = 0; m * 60 <= R.duration; m++) {
+      ctx.fillStyle = '#5c605c';
+      ctx.fillText(m + '분', M + ((m * 60) / Math.max(0.1, R.duration)) * plotW - 6, h - 5);
+    }
     for (const t of spreadTeams) {
-      ctx.beginPath(); ctx.strokeStyle = T[t].color; ctx.lineWidth = 2;
-      spread[t].forEach((val, k) => { const x = M + (k / (N - 1)) * (w - M); k ? ctx.lineTo(x, Y(val)) : ctx.moveTo(x, Y(val)); });
+      const tc = T[t].color || '#121413';
+      ctx.beginPath();
+      spread[t].forEach((val, k) => { const x = Xk(k); k ? ctx.lineTo(x, Y(val)) : ctx.moveTo(x, Y(val)); });
+      ctx.lineTo(Xk(N - 1), baseY); ctx.lineTo(Xk(0), baseY); ctx.closePath();
+      ctx.fillStyle = tc + '1a'; ctx.fill();
+
+      ctx.beginPath(); ctx.strokeStyle = tc; ctx.lineWidth = 2;
+      spread[t].forEach((val, k) => { const x = Xk(k); k ? ctx.lineTo(x, Y(val)) : ctx.moveTo(x, Y(val)); });
       ctx.stroke();
     }
-    ctx.fillStyle = '#1d2321'; ctx.fillRect(M + (i / (N - 1)) * (w - M) - 1, 0, 2, h - 18);
-    ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'right';
-    spreadTeams.forEach((t, k) => { ctx.fillStyle = T[t].color; ctx.fillText(`${T[t].name} ${spread[t][i].toFixed(1)}m`, w - 4 - k * 110, 12); });
+    const px = Xk(i);
+    ctx.fillStyle = '#121413'; ctx.fillRect(px - 0.75, 6, 1.5, baseY - 6);
+    for (const t of spreadTeams) {
+      const py = Y(spread[t][i]);
+      ctx.beginPath(); ctx.arc(px, py, 3.8, 0, Math.PI * 2);
+      ctx.fillStyle = T[t].color; ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+    }
+    ctx.font = '800 13.5px "Barlow Condensed", sans-serif'; ctx.textAlign = 'right';
+    spreadTeams.forEach((t, k) => { ctx.fillStyle = T[t].color; ctx.fillText(`${T[t].name} ${spread[t][i].toFixed(1)}m`, w - 8 - k * 108, 15); });
   }
-  sp.onclick = e => { const r = sp.getBoundingClientRect(); setT(((e.clientX - r.left - M) / (r.width - M)) * R.duration); };
+  sp.onclick = e => { const r = sp.getBoundingClientRect(); setT(Math.max(0, Math.min(1, (e.clientX - r.left - M) / Math.max(1, r.width - M - MR))) * R.duration); };
 
-  // ---------- 아이 카드 ----------
-  const maxD = Math.max(...P.map(p => p.distance));
+  // ---------- 선수 트레이딩 카드 ----------
+  const maxD = Math.max(1, ...P.map(p => p.distance));
   $('#teamsSum').innerHTML = T.map((t, k) => {
     const ps = P.filter(p => p.team === k);
-    return `<span><span class="dot" style="background:${t.color}"></span> ${esc(t.name)} ${ps.length}명 · 합계 <b>${(ps.reduce((a, p) => a + p.distance, 0) / 1000).toFixed(2)} km</b></span>`;
+    return `<span><span class="dot" style="background:${t.color};color:${t.color}"></span> ${esc(t.name)} ${ps.length}명 · 합계 <b>${(ps.reduce((a, p) => a + p.distance, 0) / 1000).toFixed(2)} km</b></span>`;
   }).join('');
   async function assign(p, value) {
     if (busy) return renderCards(); // 교정 저장 중에는 이름을 바꾸지 않음 (서로 덮어쓰기 방지)
     try {
       if (value === '__new') {
-        const name = await ask('새 아이 이름', { input: '' });
+        const name = await ask('새 선수 이름', { input: '' });
         if (!name) return renderCards();
         const k = { id: store.uid(), name, groupIds: [s.groupId] }; await store.putKid(k); kids = await store.listKids(); value = k.id; // 이 수업의 반에 넣음
       }
@@ -219,35 +250,110 @@ export async function renderSession(id, opts = {}) {
     if (left) return;
     renderCards(); redraw(); drawPassNets(); renderReview(); renderCompare();
   }
+  // ---------- 선수 카드 PNG 저장 ----------
+  let cardBusy = false;
+  const cardSay = (text, err = false) => {
+    const el = $('#cardMsg');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('err', err);
+  };
+  async function loadCardExporter() {
+    const [mod, allSessions] = await Promise.all([import('./card-image.js'), store.listSessions()]);
+    const cardCtx = mod.prepareCardContext({
+      session: s, kids, groupLabel: org.groupLabel(s.groupId), allSessions,
+    });
+    return { mod, cardCtx };
+  }
+  const syncCardBtns = () => {
+    const dis = busy || cardBusy;
+    if ($('#bSquadPoster')) $('#bSquadPoster').disabled = dis;
+    if ($('#bAllCardsPng')) $('#bAllCardsPng').disabled = dis;
+    document.querySelectorAll('#cards .card-dl').forEach(b => { b.disabled = dis; });
+  };
+  if ($('#bSquadPoster')) $('#bSquadPoster').onclick = async () => {
+    if (busy || cardBusy || left) return;
+    cardBusy = true; syncCardBtns(); cardSay('스쿼드 통합 포스터 이미지를 만드는 중…');
+    try {
+      const { mod, cardCtx } = await loadCardExporter();
+      if (left) return;
+      const fname = await mod.exportSquadPosterPng(cardCtx);
+      if (!left) cardSay(`${fname} 이미지를 저장했습니다. 단톡방에 바로 공유해 보세요.`);
+    } catch (e) {
+      if (!left) cardSay('포스터를 저장하지 못했어요: ' + e.message, true);
+    } finally {
+      cardBusy = false; if (!left) syncCardBtns();
+    }
+  };
+  if ($('#bAllCardsPng')) $('#bAllCardsPng').onclick = async () => {
+    if (busy || cardBusy || left) return;
+    cardBusy = true; syncCardBtns(); cardSay(`출전 선수 ${P.length}명의 개인 카드를 순서대로 저장하는 중…`);
+    try {
+      const { mod, cardCtx } = await loadCardExporter();
+      if (left) return;
+      await mod.exportAllPlayerCardsPng(cardCtx, {
+        onProgress: (k, n, who) => { if (!left) cardSay(`개인 카드 저장 중 (${k}/${n}) · ${who}`); },
+      });
+      if (!left) cardSay(`선수 개인 카드 ${P.length}장을 모두 저장했습니다.`);
+    } catch (e) {
+      if (!left) cardSay('카드를 저장하지 못했어요: ' + e.message, true);
+    } finally {
+      cardBusy = false; if (!left) syncCardBtns();
+    }
+  };
+
   function renderCards() {
     const el = $('#cards'); el.innerHTML = '';
-    for (const p of [...P].sort((a, b) => b.distance - a.distance)) {
+    const sorted = [...P].sort((a, b) => b.distance - a.distance);
+    sorted.forEach((p, idx) => {
+      const rank = idx + 1, tc = color(p);
       const c = document.createElement('div'); c.className = 'card' + (sel === p.id ? ' sel' : '');
+      c.style.setProperty('--tcol', tc);
       c.tabIndex = 0; c.setAttribute('role', 'button'); c.setAttribute('aria-pressed', sel === p.id);
-      // 이 반 아이를 먼저, 다른 반 아이는 반 이름과 함께 아래에
+      // 이 스쿼드 선수를 먼저, 다른 스쿼드 선수는 소속과 함께 아래에
       const opt = k => `<option value="${k.id}" ${s.assign[p.id] === k.id ? 'selected' : ''}>${esc(k.name)}</option>`;
       const mine = kids.filter(k => k.groupIds?.includes(s.groupId)), rest = kids.filter(k => !k.groupIds?.includes(s.groupId));
-      const opts = `<optgroup label="${esc(org.group[s.groupId]?.name ?? '이 반')}">${mine.map(opt).join('')}</optgroup>` +
-        (rest.length ? `<optgroup label="다른 반">${rest.map(k => `<option value="${k.id}" ${s.assign[p.id] === k.id ? 'selected' : ''}>${esc(k.name)} (${esc(k.groupIds.map(org.groupLabel).join(', '))})</option>`).join('')}</optgroup>` : '');
-      c.innerHTML = `<div class="nm"><span class="dot" style="background:${color(p)}"></span>
-          <select aria-label="${esc(p.label)} 이름"><option value="">${esc(p.label)}</option>${opts}<option value="__new">+ 새 아이 추가…</option></select></div>
-        <div class="row">뛴 거리 <b>${Math.round(p.distance)} m</b></div>
-        <div class="bar"><i style="width:${(p.distance / maxD) * 100}%;background:${color(p)}"></i></div>
-        <div class="row">최고 속도 <b>${(p.topSpeed * 3.6).toFixed(1)} km/h</b></div>
-        <div class="row">전력질주 <b>${p.sprints}회</b></div>
-        <div class="row">공 소유 <span class="beta">베타</span> <b>${p.possession.toFixed(0)}초 · ${p.touches}번</b></div>
-        <div class="row">패스 보냄/받음 <span class="beta">베타</span> <b>${p.passes} / ${p.received}</b></div>
-        <canvas aria-label="${esc(label(p))} 히트맵"></canvas>`;
+      const opts = `<optgroup label="${esc(org.group[s.groupId]?.name ?? '이 스쿼드')}">${mine.map(opt).join('')}</optgroup>` +
+        (rest.length ? `<optgroup label="다른 스쿼드">${rest.map(k => `<option value="${k.id}" ${s.assign[p.id] === k.id ? 'selected' : ''}>${esc(k.name)} (${esc(k.groupIds.map(org.groupLabel).join(', '))})</option>`).join('')}</optgroup>` : '');
+      c.innerHTML = `<div class="nm"><span class="card-rank ${rank <= 2 ? 'r' + rank : ''}">${String(rank).padStart(2, '0')}</span><span class="dot" style="background:${tc}"></span>
+          <select aria-label="${esc(p.label)} 이름"><option value="">${esc(p.label)}</option>${opts}<option value="__new">+ 새 선수 추가…</option></select></div>
+        <div class="card-hero-stat"><span>활동 거리</span><b>${Math.round(p.distance)}<small>m</small></b></div>
+        <div class="bar"><i style="width:${(p.distance / maxD) * 100}%;background:${tc}"></i></div>
+        <div class="card-stats-grid">
+          <div class="card-cell"><span>최고 스피드</span><b>${(p.topSpeed * 3.6).toFixed(1)} km/h</b></div>
+          <div class="card-cell"><span>전력질주</span><b>${p.sprints}회</b></div>
+          <div class="card-cell"><span>공 소유 <i class="beta" style="font-style:normal">BETA</i></span><b>${p.possession.toFixed(0)}초 · ${p.touches}회</b></div>
+          <div class="card-cell"><span>패스 보냄/받음</span><b>${p.passes} / ${p.received}</b></div>
+        </div>
+        <canvas aria-label="${esc(label(p))} 히트맵"></canvas>
+        <button type="button" class="card-dl" aria-label="${esc(label(p))} 카드 PNG 저장">카드 PNG 저장</button>`;
       const selEl = c.querySelector('select');
       selEl.onclick = e => e.stopPropagation(); selEl.onkeydown = e => e.stopPropagation();
       selEl.onchange = () => assign(p, selEl.value);
+      const dlBtn = c.querySelector('.card-dl');
+      dlBtn.onclick = async e => {
+        e.stopPropagation();
+        if (busy || cardBusy || left) return;
+        cardBusy = true; syncCardBtns(); cardSay(`${label(p)} 선수 카드를 이미지로 만드는 중…`);
+        try {
+          const { mod, cardCtx } = await loadCardExporter();
+          if (left) return;
+          const fname = await mod.exportPlayerCardPng(cardCtx, p.id);
+          if (!left) cardSay(`${fname} 이미지를 저장했습니다.`);
+        } catch (err) {
+          if (!left) cardSay('카드를 저장하지 못했어요: ' + err.message, true);
+        } finally {
+          cardBusy = false; if (!left) syncCardBtns();
+        }
+      };
+      dlBtn.onkeydown = e => e.stopPropagation();
       const pick = () => { sel = sel === p.id ? null : p.id; renderCards(); redraw(); };
       c.onclick = pick; c.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } };
       el.append(c);
       const cv = c.querySelector('canvas'), w = cv.clientWidth, ctx = fit(cv, w, courtHeight(w, L, W)), { s: sc, pad } = drawCourt(ctx, w, L, W);
       ctx.drawImage(heatOf(p.id), pad, pad, L * sc, W * sc);
-    }
-    if (busy) el.querySelectorAll('select').forEach(x => { x.disabled = true; });
+    });
+    syncCardBtns();
   }
 
   // ---------- 검수·교정 ----------
@@ -275,6 +381,7 @@ export async function renderSession(id, opts = {}) {
     $('#bDelete').disabled = busy;
     $('#bSaveFile').disabled = busy;
     document.querySelectorAll('#cards select').forEach(el => { el.disabled = busy; });
+    syncCardBtns();
   }
   function fillB(keep) {
     const a = P[pickNum(selA)], ps = a ? P.filter(p => p.team === a.team && p.id !== a.id) : [];

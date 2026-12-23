@@ -1,0 +1,358 @@
+// 선수 브리핑 엔진 (순수 계산, 화면 없음):
+// - 실시간 선수별 프레임 속도(km/h, 교정 경계·가려짐 제외)
+// - 수업 시작 전 5분 브리핑용 자동 하이라이트 타임스탬프 (최고 스프린트·연속 패스 빌드업·장거리 볼 운반)
+// - 중·고등학생 눈높이의 프로 선수 매치 프로필 (풋살 포지션·플레이 스타일 아키타입·5대 퍼포먼스 지수·패스 케미·개인 신기록 PB)
+import { possession } from './track.js';
+import { reviewBreakIndices } from './stats.js';
+import { computeTactics, convexHull, polyArea } from './tactics.js';
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const r1 = v => Math.round(v * 10) / 10;
+
+/** 선수별 매 프레임 속도(m/s, 길이 N). 0.5초 중심 이동평균 위치에서 재고, 가려짐·교정 경계·9m/s 초과 튐은 0으로 둔다.
+ * 긴 영상(수십만 칸)에서도 인자 수 한계(RangeError)가 나지 않도록 스프레드를 쓰지 않는다. */
+export function computeFrameSpeeds(R) {
+  const P = R.players, N = R.ball.length / 2, dt = R.dt, half = 2;
+  return P.map(p => {
+    const out = new Float32Array(N);
+    if (N < 6) return out;
+    const preX = new Float64Array(N + 1), preY = new Float64Array(N + 1);
+    for (let i = 0; i < N; i++) {
+      preX[i + 1] = preX[i] + p.path[2 * i];
+      preY[i + 1] = preY[i] + p.path[2 * i + 1];
+    }
+    const sx = new Float32Array(N), sy = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const lo = Math.max(0, i - half), hi = Math.min(N, i + half + 1), cnt = hi - lo;
+      sx[i] = (preX[hi] - preX[lo]) / cnt;
+      sy[i] = (preY[hi] - preY[lo]) / cnt;
+    }
+    const cut = new Uint8Array(N);
+    for (const j of reviewBreakIndices(p, dt)) {
+      for (let i = Math.max(0, j - half - 1); i <= Math.min(N - 1, j + half + 1); i++) cut[i] = 1;
+    }
+    const raw = new Float32Array(N);
+    for (let i = 1; i < N; i++) {
+      let hidNear = cut[i] === 1;
+      for (let k = Math.max(0, i - half - 1); !hidNear && k <= Math.min(N - 1, i + half); k++) {
+        if (p.hidden[k]) hidNear = true;
+      }
+      if (hidNear) continue;
+      const v = Math.hypot(sx[i] - sx[i - 1], sy[i] - sy[i - 1]) / dt;
+      raw[i] = v <= 9 ? v : 0;
+    }
+    // 0.5초 이동평균으로 화면 게이지 떨림 완화
+    let sum = 0;
+    const win = Math.max(1, Math.round(0.5 / dt));
+    for (let i = 0; i < N; i++) {
+      sum += raw[i];
+      if (i >= win) sum -= raw[i - win];
+      out[i] = sum / Math.min(i + 1, win);
+    }
+    return out;
+  });
+}
+
+// 선수별 스프린트 구간 추출: 속도 > sprintMs(기본 4.0m/s = 14.4km/h)가 최소 0.4초 이상 이어진 알짜 질주만
+function extractSprintEvents(R, speeds, sprintMs = 4.0) {
+  const dt = R.dt, N = R.ball.length / 2, minCells = Math.max(3, Math.round(0.4 / dt));
+  const perPlayer = R.players.map(() => []);
+  const all = [];
+  R.players.forEach((p, pid) => {
+    const sp = speeds[pid];
+    let i = 0;
+    while (i < N) {
+      if (sp[i] <= sprintMs) { i++; continue; }
+      let e = i, peakI = i, peakV = sp[i];
+      while (e + 1 < N && sp[e + 1] > sprintMs * 0.88) {
+        e++;
+        if (sp[e] > peakV) { peakV = sp[e]; peakI = e; }
+      }
+      if (e - i + 1 >= minCells) {
+        const dist = Math.hypot(p.path[2 * e] - p.path[2 * i], p.path[2 * e + 1] - p.path[2 * i + 1]);
+        const ev = {
+          kind: 'sprint',
+          playerId: pid,
+          team: p.team,
+          start: r1(i * dt),
+          end: r1(e * dt),
+          peakT: r1(peakI * dt),
+          seekT: r1(Math.max(0, peakI * dt - 2.0)),
+          kmh: r1(peakV * 3.6),
+          meters: r1(dist),
+          score: peakV * 3.6 + Math.min(6, dist * 0.4),
+        };
+        perPlayer[pid].push(ev);
+        all.push(ev);
+      }
+      i = e + 1;
+    }
+    perPlayer[pid].sort((a, b) => b.kmh - a.kmh || b.meters - a.meters);
+  });
+  // 전체 TOP 스프린트는 한 선수가 독식하지 않도록 선수당 최고 1개씩 먼저 고른 뒤 보충
+  all.sort((a, b) => b.score - a.score || a.peakT - b.peakT);
+  const top = [], usedP = new Set();
+  for (const ev of all) {
+    if (!usedP.has(ev.playerId)) { top.push(ev); usedP.add(ev.playerId); if (top.length >= 3) break; }
+  }
+  for (const ev of all) {
+    if (top.length >= 3) break;
+    if (!top.includes(ev)) top.push(ev);
+  }
+  return { perPlayer, top };
+}
+
+// 연속 패스 빌드업 구간 추출: 같은 팀 안에서 5초 이내 간격으로 2회 이상 연속 이어진 패스 체인
+function extractPassChains(R) {
+  const P = R.players, passes = R.passes || [];
+  if (!passes.length) return [];
+  const chains = [];
+  let cur = null;
+  for (const ps of passes) {
+    const team = P[ps.from]?.team;
+    if (team == null || P[ps.to]?.team !== team) continue;
+    // 사이에 상대 팀 뺏김이 없었고 직전 받은 선수가 다시 보냈으며 5.5초 이내일 때 한 빌드업으로 연결
+    const hasTurnoverBetween = cur && (R.turnovers || []).some(tv => tv.t >= cur.endT && tv.t <= ps.t);
+    if (cur && !hasTurnoverBetween && cur.lastTo === ps.from && ps.t - cur.endT <= 5.5) {
+      cur.count++;
+      cur.endT = ps.t;
+      cur.lastTo = ps.to;
+      cur.players.push(ps.to);
+    } else {
+      if (cur && cur.count >= 2) chains.push(cur);
+      cur = { team, startT: ps.t, endT: ps.t, count: 1, lastTo: ps.to, players: [ps.from, ps.to] };
+    }
+  }
+  if (cur && cur.count >= 2) chains.push(cur);
+  return chains
+    .sort((a, b) => b.count - a.count || (a.endT - a.startT) - (b.endT - b.startT))
+    .slice(0, 3)
+    .map(c => ({
+      kind: 'buildup',
+      team: c.team,
+      playerId: c.players[0],
+      players: c.players,
+      count: c.count,
+      start: r1(Math.max(0, c.startT - 1.0)),
+      end: r1(Math.min(R.duration, c.endT + 1.5)),
+      peakT: r1(c.startT),
+      seekT: r1(Math.max(0, c.startT - 2.0)),
+    }));
+}
+
+// 볼 드리블 운반 구간 추출: 공을 소유한 채로 3.5m 이상 전진/이동한 구간
+function extractDribbleCarries(R) {
+  const dt = R.dt, P = R.players, N = R.ball.length / 2;
+  const ball = Float32Array.from(R.ball, v => (v == null ? NaN : v));
+  const pz = possession(ball, P.map(p => ({ team: p.team, pos: p.path })), dt);
+  const carries = [];
+  for (const seg of pz.segments) {
+    const p = P[seg.p], s = seg.s, e = Math.min(N - 1, seg.e - 1);
+    if (e <= s) continue;
+    let anyBreak = false;
+    for (const b of reviewBreakIndices(p, dt)) if (b > s && b <= e) anyBreak = true;
+    if (anyBreak) continue;
+    const disp = Math.hypot(p.path[2 * e] - p.path[2 * s], p.path[2 * e + 1] - p.path[2 * s + 1]);
+    const dur = (seg.e - seg.s) * dt;
+    if (disp >= 3.5 && dur >= 0.8) {
+      carries.push({
+        kind: 'carry',
+        playerId: seg.p,
+        team: p.team,
+        start: r1(s * dt),
+        end: r1(e * dt),
+        peakT: r1(((s + e) / 2) * dt),
+        seekT: r1(Math.max(0, s * dt - 1.5)),
+        meters: r1(disp),
+        seconds: r1(dur),
+      });
+    }
+  }
+  return carries.sort((a, b) => b.meters - a.meters).slice(0, 3);
+}
+
+// 풋살 5대 퍼포먼스 지수 (55~99 스케일: 중·고등학생 매치 카드용 EA FC / Opta 감성)
+function calcRatings(p, durMin, areaRatio) {
+  const kmh = p.topSpeed * 3.6;
+  const mPerMin = durMin > 0 ? p.distance / durMin : 0;
+  const sprPer5 = durMin > 0 ? (p.sprints / durMin) * 5 : 0;
+  const linkPer5 = durMin > 0 ? ((p.passes + p.received) / durMin) * 5 : 0;
+  const touchPer5 = durMin > 0 ? ((p.touches + p.possession * 0.4) / durMin) * 5 : 0;
+
+  const scale = (val, lo, hi) => Math.round(clamp(58 + ((val - lo) / Math.max(1e-6, hi - lo)) * 39, 55, 98));
+  const pac = scale(kmh, 13, 28);
+  const sta = scale(mPerMin, 45, 125);
+  const spr = scale(sprPer5, 1, 22);
+  const pas = scale(linkPer5, 0.5, 14);
+  const dri = scale(touchPer5 + areaRatio * 8, 2, 26);
+  const ovr = Math.round(pac * 0.24 + sta * 0.26 + spr * 0.18 + pas * 0.16 + dri * 0.16);
+  return { ovr, pac, sta, spr, pas, dri, mPerMin: r1(mPerMin), kmh: r1(kmh) };
+}
+
+// 평균 위치와 자기 진영 방향(ownGoalLeft)으로 풋살/축구 전술 포지션 판정
+function classifyPosition(p, isGk, ownLeft, meanX, meanY, L, W) {
+  if (isGk) return { code: 'GK', role: '스위퍼 키퍼' };
+  // 공격 방향 기준 전진 비율 (0 = 자기 골라인, 1 = 상대 골라인), 좌우 비율 (0 = 왼쪽 터치라인, 1 = 오른쪽 터치라인)
+  const attX = ownLeft ? meanX / L : (L - meanX) / L;
+  const latY = ownLeft ? meanY / W : (W - meanY) / W;
+  if (attX < 0.36) return { code: 'DF', role: '픽소 · 후방 빌드업' };
+  if (attX > 0.64) return { code: 'ST', role: '피보 · 최전방 타겟' };
+  if (latY < 0.33) return { code: 'LW', role: '좌측 아라 · 윙어' };
+  if (latY > 0.67) return { code: 'RW', role: '우측 아라 · 윙어' };
+  return { code: 'CM', role: '중원 플레이메이커' };
+}
+
+const ARCHETYPES = [
+  { key: 'speed', tag: '라인 브레이커', desc: '폭발적인 최고 속도로 수비 뒷공간을 타격' },
+  { key: 'stamina', tag: '박스 투 박스 엔진', desc: '공수 전 구역을 쉼 없이 커버하는 활동량' },
+  { key: 'pass', tag: '빌드업 마에스트로', desc: '패스 연결의 중심축이 되는 볼 배급' },
+  { key: 'sprint', tag: '하이프레싱 러너', desc: '반복적인 스프린트로 공수 전환을 주도' },
+  { key: 'control', tag: '볼 키핑 스페셜리스트', desc: '높은 볼 터치와 소유로 템포를 조율' },
+  { key: 'space', tag: '공간 크리에이터', desc: '넓은 활동 반경으로 팀의 패스 길을 개척' },
+  { key: 'defense', tag: '수비 밸런서', desc: '후방 라인을 안정적으로 지키는 수비 헌신' },
+];
+
+/**
+ * 수업 결과(R)에서 브리핑 모드에 필요한 모든 데이터를 한 번에 계산한다.
+ * opts.assign: { [playerId]: kidId }
+ * opts.currentSessionId: 현재 세션 id (신기록 비교 시 자기 자신 제외용)
+ * opts. currentDate: 'YYYY-MM-DD'
+ * opts.historySessions: 저장소의 전체 세션 배열 (개인 신기록 PB 및 성장률 계산용, 선택)
+ */
+export function computeBriefing(R, opts = {}) {
+  const P = R.players, [L, W] = R.court, N = R.ball.length / 2, dt = R.dt;
+  const durMin = Math.max(0.1, R.duration / 60);
+  const tc = computeTactics(R);
+  const speeds = computeFrameSpeeds(R);
+  const sprintData = extractSprintEvents(R, speeds);
+  const buildups = extractPassChains(R);
+  const carries = extractDribbleCarries(R);
+
+  // 선수별 평균 위치 & 활동 반경(샘플링 볼록 껍질 면적)
+  const step = Math.max(1, Math.floor(N / 300));
+  const geom = P.map(p => {
+    let sx = 0, sy = 0, cnt = 0;
+    const pts = [];
+    for (let i = 0; i < N; i++) {
+      if (p.hidden[i]) continue;
+      sx += p.path[2 * i]; sy += p.path[2 * i + 1]; cnt++;
+      if (i % step === 0) pts.push([p.path[2 * i], p.path[2 * i + 1]]);
+    }
+    const mx = cnt ? sx / cnt : L / 2, my = cnt ? sy / cnt : W / 2;
+    const hull = pts.length >= 3 ? convexHull(pts) : [];
+    const area = hull.length >= 3 ? polyArea(hull) : 0;
+    return { meanX: mx, meanY: my, coverArea: area, areaRatio: clamp(area / (L * W), 0, 1) };
+  });
+
+  // 패스 단짝(듀오) 집계
+  const pairCount = new Map();
+  for (const ps of R.passes || []) {
+    if (P[ps.from]?.team !== P[ps.to]?.team) continue;
+    const a = Math.min(ps.from, ps.to), b = Math.max(ps.from, ps.to), k = `${a}-${b}`;
+    pairCount.set(k, (pairCount.get(k) || 0) + 1);
+  }
+  const bestPartnerOf = pid => {
+    let bestId = null, bestN = 0;
+    for (const [k, n] of pairCount.entries()) {
+      const [a, b] = k.split('-').map(Number);
+      if (a === pid && n > bestN) { bestN = n; bestId = b; }
+      else if (b === pid && n > bestN) { bestN = n; bestId = a; }
+    }
+    return bestId != null ? { partnerId: bestId, count: bestN } : null;
+  };
+
+  // 과거 기록 대비 개인 신기록(PB) 및 성장 지표 계산
+  const assign = opts.assign || {};
+  const prevSessions = (opts.historySessions || []).filter(s =>
+    s && s.id !== opts.currentSessionId && s.result?.duration > 0 && (!opts.currentDate || s.date <= opts.currentDate)
+  );
+  function calcGrowth(p) {
+    const kidId = assign[p.id];
+    if (!kidId || !prevSessions.length) return [];
+    const past = [];
+    for (const s of prevSessions) {
+      const entry = Object.entries(s.assign || {}).find(([, v]) => v === kidId);
+      if (!entry) continue;
+      const pp = s.result.players?.[+entry[0]];
+      if (pp) past.push({ mPerMin: pp.distance / Math.max(0.1, s.result.duration / 60), kmh: pp.topSpeed * 3.6 });
+    }
+    if (!past.length) return [];
+    const badges = [];
+    const maxKmh = past.reduce((m, x) => Math.max(m, x.kmh), 0);
+    const avgMpm = past.reduce((a, x) => a + x.mPerMin, 0) / past.length;
+    const curKmh = p.topSpeed * 3.6, curMpm = p.distance / durMin;
+    if (curKmh > maxKmh + 0.3) badges.push({ type: 'pb', text: `최고 속도 PB 경신 (+${(curKmh - maxKmh).toFixed(1)} km/h)` });
+    if (avgMpm > 10 && curMpm > avgMpm * 1.05) badges.push({ type: 'up', text: `활동량 평균 대비 +${Math.round(((curMpm - avgMpm) / avgMpm) * 100)}%` });
+    return badges;
+  }
+
+  // 모든 선수가 각자 돋보이는 플레이 스타일 아키타입 배정 (팀/경기 내 상대 강점 기반)
+  const maxBy = fn => Math.max(1e-6, ...P.map(fn));
+  const mDist = maxBy(p => p.distance), mSpd = maxBy(p => p.topSpeed), mSpr = maxBy(p => p.sprints);
+  const mPass = maxBy(p => p.passes + p.received), mCtrl = maxBy(p => p.touches + p.possession * 0.5);
+  const mArea = Math.max(1e-6, ...geom.map(g => g.coverArea));
+
+  const usedArch = new Map();
+  const profiles = P.map((p, pid) => {
+    const g = geom[pid];
+    const isGk = tc.gk[p.team] === p.id;
+    const ownLeft = tc.ownGoalLeft[p.team] ?? (g.meanX < L / 2);
+    const pos = classifyPosition(p, isGk, ownLeft, g.meanX, g.meanY, L, W);
+    const ratings = calcRatings(p, durMin, g.areaRatio);
+    const defDepth = ownLeft ? 1 - g.meanX / L : g.meanX / L;
+
+    const scores = {
+      speed: p.topSpeed / mSpd,
+      stamina: p.distance / mDist,
+      pass: (p.passes + p.received) > 0 ? (p.passes + p.received) / mPass : 0,
+      sprint: p.sprints > 0 ? p.sprints / mSpr : 0,
+      control: (p.touches + p.possession * 0.5) > 0 ? (p.touches + p.possession * 0.5) / mCtrl : 0,
+      space: g.coverArea / mArea,
+      defense: isGk ? 1.1 : defDepth * 0.9,
+    };
+    // 한 경기에 똑같은 칭호만 몰리지 않도록 이미 배정된 아키타입은 미세 감점(0.08/명)해 학생마다 각자의 개성이 드러나게 함
+    const bestArch = [...ARCHETYPES].sort((a, b) => {
+      const sa = (scores[a.key] || 0) - (usedArch.get(a.key) || 0) * 0.08;
+      const sb = (scores[b.key] || 0) - (usedArch.get(b.key) || 0) * 0.08;
+      return sb - sa;
+    })[0];
+    if (!isGk) usedArch.set(bestArch.key, (usedArch.get(bestArch.key) || 0) + 1);
+
+    const mySprints = sprintData.perPlayer[pid];
+    const myCarry = carries.find(c => c.playerId === pid);
+    const myBuildup = buildups.find(b => b.players.includes(pid));
+    const bestMoment = mySprints[0] || myCarry || myBuildup || null;
+
+    return {
+      playerId: pid,
+      team: p.team,
+      position: pos,
+      archetype: isGk ? { key: 'gk', tag: '라스트 가디언', desc: '골문과 후방 빌드업의 시작점을 책임지는 수문장' } : bestArch,
+      ratings,
+      coverArea: Math.round(g.coverArea),
+      meanPos: [r1(g.meanX), r1(g.meanY)],
+      bestPartner: bestPartnerOf(pid),
+      growth: calcGrowth(p),
+      bestMoment,
+      sprintsList: mySprints.slice(0, 3),
+    };
+  });
+
+  // 경기 전체 대표 명장면 타임라인 (최대 8개: TOP 스프린트 3 + 패스 빌드업 3 + 드리블 돌파 2, 시간순 또는 임팩트순)
+  const highlights = [
+    ...sprintData.top,
+    ...buildups,
+    ...carries.slice(0, 2),
+  ];
+
+  // 베스트 패스 케미 듀오 (경기 전체 1위)
+  let topDuo = null;
+  for (const [k, n] of pairCount.entries()) {
+    if (!topDuo || n > topDuo.count) {
+      const [a, b] = k.split('-').map(Number);
+      topDuo = { playerA: a, playerB: b, team: P[a].team, count: n };
+    }
+  }
+
+  return { tactics: tc, speeds, profiles, highlights, topDuo };
+}

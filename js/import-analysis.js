@@ -8,7 +8,9 @@ import { fmtTime } from './court.js';
 // 분석 방식 코드 → 화면에 보일 말 (내부 코드는 그대로 보이지 않게)
 const ENGINES = {
   'classical-v1': '색상·움직임 기반 분석 v1 (예전 방식)',
-  'classical-v2': '색상·움직임 기반 분석 v2 (움직임을 예측해 따라가는 추적, 지금 기본)',
+  'classical-v2': '색상·움직임 기반 분석 v2 (움직임을 예측해 따라가는 추적)',
+  'classical-v3': '색상·외형 기반 분석 v3 (흔들림 보정·강사 제외·Re-ID 번호 유지·공 관성 추적)',
+  'colab-v1': 'Google Colab GPU 정밀 분석 v1 (30fps AI 검출·외형 Re-ID 번호 유지·공 추적)',
 };
 const engineText = e => ENGINES[e] || (e ? `알 수 없는 방식 (${e})` : '–');
 
